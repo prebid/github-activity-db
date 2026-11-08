@@ -1,8 +1,9 @@
 # The scheduled sync (redesign plan D41). Every SYNC_INTERVAL_HOURS (repository variable, default
 # 2) it syncs the tracked public repositories into the newest state snapshot on release `db` and
 # saves the closed run as a new state snapshot, the newest KEEP_STATES kept. When every synced
-# repository's outcome is `complete` and the file's schema version is the dashboard's, it also
-# replaces the dashboard's copy, `dashboard-v<version>.db.gz`, and starts an Amplify build.
+# repository succeeded, no other tracked repository is stored, and the file's schema version is
+# the dashboard's, it also replaces the dashboard's copy, `dashboard-v<version>.db.gz`, and starts
+# an Amplify build.
 # Scheduled runs do nothing until the repository variable SYNC_ENABLED is `true`; a manual run
 # always syncs, and publishes only from main.
 name: sync
@@ -22,6 +23,10 @@ on:
         description: One OWNER/NAME=N for ghactivity sync --allow-deletions (it takes one)
         type: string
         default: ""
+      prune_untracked:
+        description: Delete the stored repositories already marked untracked (ghactivity sync --prune-untracked)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -42,7 +47,8 @@ env:
   KEEP_STATES: "12"
   # The schema version the dashboard reads (db/schema.py SCHEMA_VERSION); its copy is named after it.
   DASHBOARD_VERSION: "2"
-  # D41 Phase 1: the workflow's own token reads public repositories only.
+  # D41 Phase 1: the workflow's own token reads public repositories only, so the sync runs on a
+  # copy of tracking.toml without these.
   SKIP: prebid/prebid-agent-skills prebid/prebidjs-releaser prebid/automation-testing
   # alembic/env.py refuses any file named github_activity.db (D26).
   DATABASE_URL: sqlite+aiosqlite:///./work/activity.db
@@ -120,29 +126,37 @@ jobs:
       - name: Migrate to head
         if: steps.due.outputs.due == 'true'
         run: uv run --no-sync alembic upgrade head
-      - name: Repositories to sync
+      - name: Public tracking configuration
         id: repos
         if: steps.due.outputs.due == 'true'
-        # SKIP is split into one argument per repository.
-        run: uv run --no-sync python scripts/scheduled_sync.py repos --skip $SKIP | tee -a "$GITHUB_OUTPUT"
+        # SKIP is split into one argument per repository. Without --repo, the sync marks a stored
+        # repository this file no longer lists untracked (D27).
+        run: |
+          uv run --no-sync python scripts/scheduled_sync.py public-config --skip $SKIP \
+            --out "$RUNNER_TEMP/tracking.public.toml" | tee -a "$GITHUB_OUTPUT"
       - name: Sync
         id: sync
         if: steps.due.outputs.due == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          REPOS: ${{ steps.repos.outputs.repos }}
+          TRACKING_CONFIG_PATH: ${{ steps.repos.outputs.config }}
           DRY_RUN: ${{ inputs.dry_run }}
           ALLOW: ${{ inputs.allow_deletions }}
+          PRUNE_UNTRACKED: ${{ inputs.prune_untracked }}
         run: |
+          if [ ! -f "$TRACKING_CONFIG_PATH" ]; then
+            echo "::error::the public tracking configuration '$TRACKING_CONFIG_PATH' is missing"; exit 1
+          fi
           args=()
-          for repo in $REPOS; do args+=(--repo "$repo"); done
-          read -r -a entries <<< "$ALLOW"
+          # Every word of the input, across lines, counts as an entry.
+          read -r -d '' -a entries <<< "$ALLOW" || true
           if [ "${#entries[@]}" -gt 1 ]; then
             echo "::error::allow_deletions takes one OWNER/NAME=N, not ${#entries[@]}"
             exit 1
           fi
           for entry in "${entries[@]}"; do args+=(--allow-deletions "$entry"); done
           if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+          if [ "$PRUNE_UNTRACKED" = true ]; then args+=(--prune-untracked); fi
           set +e
           uv run --no-sync ghactivity sync --max-minutes 50 "${args[@]}"
           code=$?
@@ -221,18 +235,22 @@ jobs:
             fi
           fi
       - name: Upload the state snapshot
-        # A re-run of an older run's publish would otherwise put its older data back.
+        # A re-run of an older run's publish would otherwise put its older data back; a re-run of
+        # this run's publish finds its snapshot already uploaded and goes on to the copy.
         run: |
           if ! [[ "$STATE" =~ ^state-[0-9]{8}T[0-9]{6}Z\.db\.gz$ ]]; then
             echo "::error::'$STATE' is not a state snapshot name"; exit 1
           fi
           newest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE" --jq \
             '[.assets[] | select(.state == "uploaded") | .name | select(test("^state-[0-9]{8}T[0-9]{6}Z[.]db[.]gz$"))] | max // ""')
-          if [ -n "$newest" ] && ! [[ "$STATE" > "$newest" ]]; then
-            echo "::error::$STATE is not newer than the published $newest; nothing was published"
+          if [ "$STATE" = "$newest" ]; then
+            echo "$STATE is already uploaded"
+          elif [ -n "$newest" ] && ! [[ "$STATE" > "$newest" ]]; then
+            echo "::error::$STATE is older than the published $newest; nothing was published"
             exit 1
+          else
+            gh release upload "$RELEASE" "out/$STATE" --repo "$GITHUB_REPOSITORY"
           fi
-          gh release upload "$RELEASE" "out/$STATE" --repo "$GITHUB_REPOSITORY"
       - name: Replace the dashboard copy
         if: needs.sync.outputs.publish_dashboard == 'true'
         # Upload under a new name, then delete the old copy and rename: the copy is missing only
@@ -272,12 +290,16 @@ jobs:
           curl -fsS --retry 3 --retry-all-errors -X POST -H "Content-Type: application/json" \
             -d "{}" "$WEBHOOK" > /dev/null
       - name: Prune old state snapshots
+        # Only names still on the release: a re-run finds some already deleted.
         run: |
+          present=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE" --jq '.assets[].name')
           for name in $PRUNE; do
             if ! [[ "$name" =~ ^state-[0-9]{8}T[0-9]{6}Z\.db\.gz$ ]]; then
               echo "::error::'$name' is not a state snapshot name"; exit 1
             fi
-            gh release delete-asset "$RELEASE" "$name" --repo "$GITHUB_REPOSITORY" --yes
+            if grep -qxF "$name" <<< "$present"; then
+              gh release delete-asset "$RELEASE" "$name" --repo "$GITHUB_REPOSITORY" --yes
+            fi
           done
       - name: Keep the schedule enabled
         # GitHub disables a public repository's schedule after 60 days without activity; a

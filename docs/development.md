@@ -270,28 +270,39 @@ Settings (repository Settings, Secrets and variables, Actions):
 
 | Name | Kind | Meaning |
 |------|------|---------|
-| `SYNC_ENABLED` | variable | `true` turns on the hourly schedule; anything else and scheduled runs do nothing |
+| `SYNC_ENABLED` | variable | `true` (in any case) turns on the hourly schedule; anything else and scheduled runs do nothing |
 | `SYNC_INTERVAL_HOURS` | variable | Hours between syncs, 1 to 168 (default 2); a run 30 minutes early still counts. The dashboard warns when its data is more than 8 hours old, so above about 3 hours raise its `staleAfterHours` too |
 | `AMPLIFY_WEBHOOK_URL` | secret | The Amplify incoming webhook for the dashboard's `main` branch; a run that replaces the dashboard's copy fails without it |
 
 A manual run (Actions, sync, Run workflow) always syncs, publishes only from `main`, and takes
-`dry_run` (plan only) and `allow_deletions` (one `OWNER/NAME=N` for the delete guard). The
-private repositories are skipped until Phase 2 adds a GitHub App (`SKIP` in the workflow).
-Scheduled runs and manual runs share one concurrency group: a new run waits for a running one
-and replaces a pending one, so a manual run queued behind a long run can be replaced by the next
-hourly run.
+`dry_run` (plan only), `allow_deletions` (one `OWNER/NAME=N` for the delete guard), and
+`prune_untracked` (delete the stored repositories already marked untracked). The sync runs on a
+copy of `tracking.toml` without the private repositories (`SKIP` in the workflow) and with no
+`--repo`, so a repository dropped from `tracking.toml` is marked untracked and turns each run red
+until a run with `prune_untracked` deletes its rows. Scheduled runs and manual runs share one
+concurrency group: a new run waits for a running one and replaces a pending one, so a manual run
+queued behind a long run can be replaced by the next hourly run.
 
-To roll back, delete the newer `state-*` assets from the release: the next run starts from the
-newest one left. The dashboard's copy is not rolled back by that; to roll it back too, delete
-`dashboard-v2.db.gz`, upload the chosen state snapshot under that name, and start an Amplify
-build. The `report` job is red when a run that was due exited 2, held the dashboard's copy, or
+To roll back:
+
+1. Set `SYNC_ENABLED` to anything but `true`, and wait for any running run to finish, so no run
+   publishes a newer state from the data being rolled back.
+2. Delete the newer `state-*` assets from the release: the next run starts from the newest one
+   left.
+3. To roll back the dashboard's copy too, delete `dashboard-v2.db.gz` and any
+   `dashboard-v2.db.gz.new`, upload the chosen state snapshot as `dashboard-v2.db.gz`, and start
+   an Amplify build.
+4. Set `SYNC_ENABLED` back to `true`.
+
+The `report` job is red when a run that was due exited 2, held the dashboard's copy, or
 published nothing; the `check` step lists why a copy was held.
 
 To run a step of the workflow locally:
 
 ```bash
-uv run python scripts/scheduled_sync.py repos --skip prebid/prebid-agent-skills prebid/prebidjs-releaser prebid/automation-testing
-uv run python scripts/scheduled_sync.py check work/activity.db --after-run 1 --sync-exit 0 --dashboard-version 2 --repo prebid/go-gdpr
+uv run python scripts/scheduled_sync.py public-config --skip prebid/prebid-agent-skills prebid/prebidjs-releaser prebid/automation-testing --out tracking.public.toml
+# check takes every repository the run synced, as public-config printed them:
+uv run python scripts/scheduled_sync.py check work/activity.db --after-run 1 --sync-exit 0 --dashboard-version 2 $(printf -- '--repo %s ' prebid/go-gdpr prebid/openrtb)
 mkdir -p out && uv run python scripts/scheduled_sync.py snapshot work/activity.db out/state-20261108T141700Z.db.gz
 ```
 

@@ -71,48 +71,102 @@ def _config(tmp_path: Path, text: str = TRACKING) -> Path:
     return path
 
 
-# repos ------------------------------------------------------------------------------------------
+# public-config ----------------------------------------------------------------------------------
 
 
-def test_repos_lists_the_configured_repositories_in_file_order_except_those_skipped(
-    tmp_path: Path,
-) -> None:
-    result = _script("repos", "--config", _config(tmp_path), "--skip", "PREBID/go-gdpr")
+def _public(
+    tmp_path: Path, *skip: str, config: Path | None = None
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    out = tmp_path / "tracking.public.toml"
+    args: list[str | Path] = ["public-config", "--out", out]
+    if config is not None:
+        args += ["--config", config]
+    if skip:
+        args += ["--skip", *skip]
+    return _script(*args), out
+
+
+def test_public_config_writes_tracking_toml_without_the_skipped_entries(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    result, out = _public(tmp_path, "PREBID/go-gdpr", config=config)
     assert (result.returncode, result.stderr) == (0, "")
-    assert result.stdout == "repos=prebid/Prebid.js prebid/openrtb\n"
-
-
-def test_repos_without_a_skip_list_lists_every_repository(tmp_path: Path) -> None:
-    result = _script("repos", "--config", _config(tmp_path))
-    assert (result.returncode, result.stderr) == (0, "")
-    assert result.stdout == "repos=prebid/Prebid.js prebid/go-gdpr prebid/openrtb\n"
-
-
-def test_repos_refuses_a_skip_entry_tracking_toml_does_not_list(tmp_path: Path) -> None:
-    result = _script(
-        "repos", "--config", _config(tmp_path), "--skip", "prebid/go-gdpr", "prebid/gone"
+    assert result.stdout == f"config={out}\nrepos=prebid/Prebid.js prebid/openrtb\n"
+    original, written = load_tracking_config(config), load_tracking_config(out)
+    assert written.full_names == ["prebid/Prebid.js", "prebid/openrtb"]
+    assert written.model_copy(update={"repositories": original.repositories}) == original
+    assert out.read_text() == TRACKING.replace(
+        '[[repositories]]\nowner = "prebid"\nname = "go-gdpr"\ngroup = "Server"\n\n', ""
     )
+
+
+def test_public_config_keeps_a_table_that_follows_a_skipped_entry(tmp_path: Path) -> None:
+    text = (
+        TRACKING + '\n[automation]\nemails = [{ email = "bot@example.test", reason = "a bot" }]\n'
+    )
+    config = _config(tmp_path, text)
+    result, out = _public(tmp_path, "prebid/openrtb", config=config)
+    assert (result.returncode, result.stderr) == (0, "")
+    written = load_tracking_config(out)
+    assert written.full_names == ["prebid/Prebid.js", "prebid/go-gdpr"]
+    assert [entry.email for entry in written.automation.emails] == ["bot@example.test"]
+
+
+def test_public_config_without_a_skip_list_keeps_every_repository(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    result, out = _public(tmp_path, config=config)
+    assert (result.returncode, result.stderr) == (0, "")
+    assert result.stdout == (
+        f"config={out}\nrepos=prebid/Prebid.js prebid/go-gdpr prebid/openrtb\n"
+    )
+    assert out.read_text() == TRACKING
+
+
+def test_public_config_refuses_a_skip_entry_tracking_toml_does_not_list(tmp_path: Path) -> None:
+    result, out = _public(tmp_path, "prebid/go-gdpr", "prebid/gone", config=_config(tmp_path))
     _refused(result, "--skip names a repository tracking.toml does not list: prebid/gone")
+    assert not out.exists()
 
 
-def test_repos_refuses_a_skip_list_that_leaves_nothing(tmp_path: Path) -> None:
-    result = _script(
-        "repos",
-        "--config",
-        _config(tmp_path),
-        "--skip",
-        "prebid/Prebid.js",
-        "prebid/go-gdpr",
-        "prebid/openrtb",
-    )
+def test_public_config_refuses_a_skip_list_that_leaves_nothing(tmp_path: Path) -> None:
+    skip = ("prebid/Prebid.js", "prebid/go-gdpr", "prebid/openrtb")
+    result, out = _public(tmp_path, *skip, config=_config(tmp_path))
     _refused(result, "--skip leaves no repository to sync")
+    assert not out.exists()
 
 
-def test_repos_refuses_a_tracking_file_that_fails_validation(tmp_path: Path) -> None:
+def test_public_config_refuses_a_tracking_file_that_fails_validation(tmp_path: Path) -> None:
     config = _config(tmp_path, TRACKING.replace("[coverage]", ""))
     with pytest.raises(TrackingConfigError) as raised:
         load_tracking_config(config)
-    _refused(_script("repos", "--config", config), f"cannot read tracking.toml: {raised.value}")
+    result, out = _public(tmp_path, config=config)
+    _refused(result, f"cannot read tracking.toml: {raised.value}")
+    assert not out.exists()
+
+
+def test_public_config_refuses_a_result_that_does_not_load(tmp_path: Path) -> None:
+    """An accepted failure naming the skipped repository leaves a file that fails validation."""
+    text = TRACKING.replace(
+        "[[repositories]]",
+        '[sync]\naccepted_failures = [{ repository = "prebid/go-gdpr", number = 1, reason = "r" }]'
+        "\n\n[[repositories]]",
+        1,
+    )
+    config = _config(tmp_path, text)
+    result, out = _public(tmp_path, "prebid/go-gdpr", config=config)
+    written = tmp_path / "expected.toml"
+    written.write_text(
+        text.replace(
+            '[[repositories]]\nowner = "prebid"\nname = "go-gdpr"\ngroup = "Server"\n\n', ""
+        )
+    )
+    with pytest.raises(TrackingConfigError) as raised:
+        load_tracking_config(written)
+    _refused(
+        result,
+        "tracking.toml without the skipped repositories does not load: "
+        + str(raised.value).replace(str(written), str(out)),
+    )
+    assert not out.exists()
 
 
 def _workflow_skip_list() -> list[str]:
@@ -121,20 +175,25 @@ def _workflow_skip_list() -> list[str]:
     return line.removeprefix("  SKIP: ").split()
 
 
-def test_the_workflow_skips_exactly_the_private_repositories_and_syncs_the_rest() -> None:
+def test_the_workflow_syncs_tracking_toml_without_exactly_the_private_repositories(
+    tmp_path: Path,
+) -> None:
     skip = _workflow_skip_list()
     assert skip == [
         "prebid/prebid-agent-skills",
         "prebid/prebidjs-releaser",
         "prebid/automation-testing",
     ]
-    result = _script("repos", "--skip", *skip)
+    result, out = _public(tmp_path, *skip)
     assert (result.returncode, result.stderr) == (0, "")
-    packaged = load_tracking_config().full_names
-    expected = [name for name in packaged if name not in skip]
-    assert result.stdout == f"repos={' '.join(expected)}\n"
+    packaged = load_tracking_config()
+    expected = [name for name in packaged.full_names if name not in skip]
+    assert result.stdout == f"config={out}\nrepos={' '.join(expected)}\n"
+    written = load_tracking_config(out)
+    assert written.full_names == expected
+    assert written.model_copy(update={"repositories": packaged.repositories}) == packaged
     # Every skipped name is configured, so exactly three fewer are synced than tracked.
-    assert len(packaged) - len(expected) == len(skip) == 3
+    assert len(packaged.full_names) - len(expected) == len(skip) == 3
 
 
 # assets -----------------------------------------------------------------------------------------
@@ -534,11 +593,23 @@ def test_snapshot_writes_a_checked_gzipped_copy(migrated_database: Path, tmp_pat
     result = _script("snapshot", migrated_database, out)
     assert (result.returncode, result.stderr) == (0, "")
     digest = hashlib.sha256(out.read_bytes()).hexdigest()
+    # The foreign keys the schema declares, counted table by table from the source.
+    with closing(sqlite3.connect(migrated_database)) as connection:
+        tables = [
+            name
+            for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        ]
+        foreign_keys = sum(
+            len(connection.execute(f"PRAGMA foreign_key_list({table})").fetchall())
+            for table in tables
+        )
+    assert foreign_keys > 0
     assert result.stdout.splitlines() == [
         f"sha256={digest}",
         f"user_version={SCHEMA_VERSION}",
-        "journal=rollback",
+        "journal_header=0101",
         "integrity_check=ok",
+        f"foreign_keys_checked={foreign_keys}",
         "foreign_key_violations=0",
         *(f"{table}={count}" for table, count in counts.items()),
     ]

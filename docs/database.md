@@ -81,7 +81,7 @@ converted to UTC, and returns aware UTC values. Defaults are `utc_now()`, never 
   create it.
 - `downgrade()` raises: migrations are never downgraded, and a database the code cannot upgrade
   is rebuilt (redesign plan 5.4). The scheduled sync never rebuilds: it upgrades the newest
-  published state snapshot (redesign plan D41), so every migration must upgrade a file that holds
+  published state snapshot (redesign plan D41), so every migration after `2d2ba76b177c` must upgrade a file that holds
   rows.
 
 ### Writing a migration

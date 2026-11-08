@@ -3,8 +3,12 @@
 Each subcommand prints ``key=value`` lines, which the workflow appends to ``$GITHUB_OUTPUT``, and
 exits 1 with its reason on stderr when it refuses.
 
-- ``repos``: the configured repositories in tracking.toml order, except those ``--skip`` names;
-  a ``--skip`` entry tracking.toml does not list is refused, so a stale skip list fails the run.
+- ``public-config --out TOML``: tracking.toml without the ``[[repositories]]`` entries ``--skip``
+  names, written to ``--out`` and loaded back, refused unless it holds exactly the other
+  repositories, in order, with every other setting unchanged; it prints the file and the
+  repositories it lists. The sync runs on it without ``--repo``, so D27 marks a stored repository
+  it no longer lists untracked. A ``--skip`` entry tracking.toml does not list is refused, so a
+  stale skip list fails the run.
 - ``assets RELEASE_JSON``: from GitHub's release response, the newest uploaded state snapshot
   (``state-<UTC time>.db.gz``), its time, and the snapshots to delete once a new one is uploaded,
   so ``--keep`` remain. A release without a state snapshot is refused: the workflow never starts
@@ -17,13 +21,16 @@ exits 1 with its reason on stderr when it refuses.
   it is closed, and its exit code is ``--sync-exit``; then decides whether the dashboard's copy may
   be replaced: every ``--repo`` a tracked repository the run succeeded for (outcome ``complete``
   and ``last_success_at`` the run's ``finished_at``, so no item failure outside
-  ``accepted_failures``), and ``PRAGMA user_version`` equal to ``--dashboard-version``.
+  ``accepted_failures``), no other tracked repository stored, and ``PRAGMA user_version`` equal to
+  ``--dashboard-version``.
 - ``snapshot DATABASE OUT``: a copy written with ``VACUUM INTO``, checked (rollback journal,
   ``integrity_check``, ``foreign_key_check``, the source's ``user_version`` and row counts), then
-  gzipped to ``OUT`` (``*.db.gz``) with a fixed header time; it prints what each check found.
+  gzipped to ``OUT`` (``*.db.gz``) with a fixed header time; it prints what each check read: the
+  header's journal bytes, ``integrity_check``'s answer, and how many foreign keys it checked.
 
 Usage:
-    python scripts/scheduled_sync.py repos [--config TOML] [--skip OWNER/NAME ...]
+    python scripts/scheduled_sync.py public-config --out TOML [--config TOML] \\
+        [--skip OWNER/NAME ...]
     python scripts/scheduled_sync.py assets RELEASE_JSON [--keep N]
     python scripts/scheduled_sync.py due --interval-hours H --last TIME --now TIME
     python scripts/scheduled_sync.py last-run DATABASE
@@ -44,10 +51,12 @@ import re
 import shutil
 import sqlite3
 import sys
+import tomllib
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from importlib import resources
 from pathlib import Path
 
 from github_activity_db.tracking import TrackingConfigError, load_tracking_config
@@ -74,11 +83,52 @@ class Refusal(Exception):
     """A subcommand refuses its input; the message says why."""
 
 
-def tracked_repositories(config: Path | None, skip: Sequence[str]) -> list[str]:
+REPOSITORY_HEADER = "[[repositories]]"
+
+
+def _without_repositories(text: str, skipped: set[str]) -> str:
+    """``text`` without each ``[[repositories]]`` entry whose owner/name, ignoring case, is in
+    ``skipped``. An entry runs from its header to the next table header, so a table that follows
+    it is kept."""
+    kept: list[str] = []
+    entry: list[str] | None = None
+
+    def close(lines: list[str] | None) -> None:
+        if lines is None:
+            return
+        fields = tomllib.loads("".join(lines[1:]))
+        if f"{fields.get('owner')}/{fields.get('name')}".lower() not in skipped:
+            kept.extend(lines)
+
+    for line in text.splitlines(keepends=True):
+        if line.strip() == REPOSITORY_HEADER:
+            close(entry)
+            entry = [line]
+        elif entry is not None and line.lstrip().startswith("["):
+            close(entry)
+            entry = None
+            kept.append(line)
+        elif entry is not None:
+            entry.append(line)
+        else:
+            kept.append(line)
+    close(entry)
+    return "".join(kept)
+
+
+def public_config(config: Path | None, skip: Sequence[str], out: Path) -> list[str]:
+    """Write tracking.toml without the skipped repositories to ``out``; return the rest."""
+    source = (
+        resources.files("github_activity_db").joinpath("tracking.toml")
+        if config is None
+        else config
+    )
     try:
-        names = load_tracking_config(config).full_names
-    except TrackingConfigError as e:
+        original = load_tracking_config(config)
+        text = source.read_text(encoding="utf-8")
+    except (TrackingConfigError, OSError) as e:
         raise Refusal(f"cannot read tracking.toml: {e}") from None
+    names = original.full_names
     configured = {name.lower() for name in names}
     unknown = [entry for entry in skip if entry.lower() not in configured]
     if unknown:
@@ -88,6 +138,23 @@ def tracked_repositories(config: Path | None, skip: Sequence[str]) -> list[str]:
     kept = [name for name in names if name.lower() not in skipped]
     if not kept:
         raise Refusal("--skip leaves no repository to sync")
+    out.write_text(_without_repositories(text, skipped), encoding="utf-8")
+    try:
+        written = load_tracking_config(out)
+    except TrackingConfigError as e:
+        out.unlink()
+        raise Refusal(
+            f"tracking.toml without the skipped repositories does not load: {e}"
+        ) from None
+    if (
+        written.full_names != kept
+        or written.model_copy(update={"repositories": original.repositories}) != original
+    ):
+        out.unlink()
+        raise Refusal(
+            "tracking.toml without the skipped repositories differs from it in more than those "
+            "entries"
+        )
     return kept
 
 
@@ -246,8 +313,9 @@ class Snapshot:
     user_version: int
     counts: dict[str, int]
     # What the copy's checks found, printed so a reader (and a test) sees each one ran.
-    journal: str
+    journal_header: str
     integrity: str
+    foreign_keys_checked: int
     foreign_key_violations: int
 
 
@@ -270,6 +338,11 @@ def write_snapshot(database: Path, out: Path) -> Snapshot:
         with closing(open_read_only(copy)) as written:
             integrity = written.execute("PRAGMA integrity_check").fetchall()
             violations = written.execute("PRAGMA foreign_key_check").fetchall()
+            # How many foreign keys foreign_key_check covered, so the output shows it ran on them.
+            ((foreign_keys,),) = written.execute(
+                "SELECT count(*) FROM sqlite_master AS t, pragma_foreign_key_list(t.name) "
+                "WHERE t.type = 'table'"
+            )
             ((copied_version,),) = written.execute("PRAGMA user_version")
             copied_counts = _counts(written)
         if integrity != [("ok",)]:
@@ -302,8 +375,9 @@ def write_snapshot(database: Path, out: Path) -> Snapshot:
         digest.hexdigest(),
         int(user_version),
         counts,
-        journal="rollback",
+        journal_header=header[18:20].hex(),
         integrity=str(integrity[0][0]),
+        foreign_keys_checked=foreign_keys,
         foreign_key_violations=len(violations),
     )
 
@@ -311,9 +385,10 @@ def write_snapshot(database: Path, out: Path) -> Snapshot:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="The steps of the scheduled sync that read files.")
     commands = parser.add_subparsers(dest="command", required=True)
-    repos = commands.add_parser("repos")
-    repos.add_argument("--config", type=Path)
-    repos.add_argument("--skip", nargs="*", default=[])
+    public = commands.add_parser("public-config")
+    public.add_argument("--config", type=Path)
+    public.add_argument("--skip", nargs="*", default=[])
+    public.add_argument("--out", type=Path, required=True)
     assets = commands.add_parser("assets")
     assets.add_argument("release", type=Path)
     assets.add_argument("--keep", type=int, default=12)
@@ -337,8 +412,9 @@ def _parser() -> argparse.ArgumentParser:
 
 def run(args: argparse.Namespace) -> list[str]:
     """The ``key=value`` lines a subcommand prints."""
-    if args.command == "repos":
-        return [f"repos={' '.join(tracked_repositories(args.config, args.skip))}"]
+    if args.command == "public-config":
+        kept = public_config(args.config, args.skip, args.out)
+        return [f"config={args.out}", f"repos={' '.join(kept)}"]
     if args.command == "assets":
         try:
             release = json.loads(args.release.read_text(encoding="utf-8"))
@@ -371,8 +447,9 @@ def run(args: argparse.Namespace) -> list[str]:
     return [
         f"sha256={found_snapshot.sha256}",
         f"user_version={found_snapshot.user_version}",
-        f"journal={found_snapshot.journal}",
+        f"journal_header={found_snapshot.journal_header}",
         f"integrity_check={found_snapshot.integrity}",
+        f"foreign_keys_checked={found_snapshot.foreign_keys_checked}",
         f"foreign_key_violations={found_snapshot.foreign_key_violations}",
         *(f"{table}={count}" for table, count in found_snapshot.counts.items()),
     ]
