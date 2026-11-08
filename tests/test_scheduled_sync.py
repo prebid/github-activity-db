@@ -132,7 +132,8 @@ def test_the_workflow_skips_exactly_the_private_repositories_and_syncs_the_rest(
     packaged = load_tracking_config().full_names
     expected = [name for name in packaged if name not in skip]
     assert result.stdout == f"repos={' '.join(expected)}\n"
-    assert (len(packaged), len(expected)) == (29, 26)
+    # Every skipped name is configured, so exactly three fewer are synced than tracked.
+    assert len(packaged) - len(expected) == len(skip) == 3
 
 
 # assets -----------------------------------------------------------------------------------------

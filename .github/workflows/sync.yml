@@ -214,6 +214,19 @@ jobs:
           new=$(asset_id "$name.new")
           delete "$name"
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$new" -f name="$name" > /dev/null
+      # Right after the copy is replaced, so a failure in the housekeeping below never leaves a
+      # new copy unbuilt.
+      - name: Start the Amplify build
+        if: needs.sync.outputs.publish_dashboard == 'true'
+        env:
+          WEBHOOK: ${{ secrets.AMPLIFY_WEBHOOK_URL }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "::error::the AMPLIFY_WEBHOOK_URL secret is not set; the dashboard was not rebuilt"
+            exit 1
+          fi
+          curl -fsS --retry 3 --retry-all-errors -X POST -H "Content-Type: application/json" \
+            -d "{}" "$WEBHOOK" > /dev/null
       - name: Prune old state snapshots
         run: |
           for name in $PRUNE; do
@@ -233,17 +246,6 @@ jobs:
           gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/$path" \
             -f message="data: record the last scheduled sync" -f content="$content" \
             ${sha:+-f sha="$sha"} > /dev/null
-      - name: Start the Amplify build
-        if: needs.sync.outputs.publish_dashboard == 'true'
-        env:
-          WEBHOOK: ${{ secrets.AMPLIFY_WEBHOOK_URL }}
-        run: |
-          if [ -z "$WEBHOOK" ]; then
-            echo "::error::the AMPLIFY_WEBHOOK_URL secret is not set; the dashboard was not rebuilt"
-            exit 1
-          fi
-          curl -fsS --retry 3 --retry-all-errors -X POST -H "Content-Type: application/json" \
-            -d "{}" "$WEBHOOK" > /dev/null
 
   # A skipped job reports success, so this job is what makes an unpublished run red.
   report:

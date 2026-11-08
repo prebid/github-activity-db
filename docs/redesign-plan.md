@@ -2406,10 +2406,11 @@ at a time, workflow-wide, in three jobs:
 - `publish` (contents write, from `main` only; no checkout, project code, or PyPI dependency):
   uploads the new state snapshot under its own name; when allowed, uploads the dashboard's copy as
   `dashboard-v2.db.gz.new`, deletes the old copy, and renames the new one, so the copy is missing
-  only between a delete and a rename; deletes the state snapshots beyond the newest 12 and any
-  left in a state other than `uploaded`; commits `data/last-sync.json` through the contents API
-  when `main` has had no commit for 7 days, so GitHub does not disable the schedule; and starts
-  the Amplify build through the `AMPLIFY_WEBHOOK_URL` secret, failing when it is not set.
+  only between a delete and a rename, and at once starts the Amplify build through the
+  `AMPLIFY_WEBHOOK_URL` secret, failing when it is not set; then deletes the state snapshots
+  beyond the newest 12 and any left in a state other than `uploaded`, and commits
+  `data/last-sync.json` through the contents API when `main` has had no commit for 7 days, so
+  GitHub does not disable the schedule.
 - `report` (no permissions): fails the workflow unless the run was not due, or it published from
   `main` with sync exit 0 and the dashboard's copy replaced; a dry run passes on sync exit 0.
 
