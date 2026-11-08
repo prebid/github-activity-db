@@ -80,11 +80,18 @@ converted to UTC, and returns aware UTC values. Defaults are `utc_now()`, never 
   missing file the driver's path resolves to under that name, is refused before SQLite would
   create it.
 - `downgrade()` raises: migrations are never downgraded, and a database the code cannot upgrade
-  is rebuilt (redesign plan 5.4).
+  is rebuilt (redesign plan 5.4). The scheduled sync never rebuilds: it upgrades the newest
+  published state snapshot (redesign plan D41), so every migration must upgrade a file that holds
+  rows.
 
 ### Writing a migration
 
 A migration changes the models (`db/models.py`), the chain, and the documents together:
+
+- Never refuse a file that holds rows: published state snapshots hold them (redesign plan D41,
+  5.1, gap 110). A new column is nullable, null meaning not recorded, or has a per-row read
+  version; a new table of GitHub-derived data is filled from what the file holds or marks the
+  rows no run has read for it.
 
 - Raise in `downgrade()`, as `alembic/script.py.mako` generates it.
 - Import only alembic, SQLAlchemy, and the standard library. Name every index, CHECK constraint, and foreign key

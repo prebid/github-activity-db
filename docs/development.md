@@ -260,32 +260,39 @@ ruff and mypy run through `uv run --no-sync`, so hooks never change the environm
 `.github/workflows/sync.yml` is the interim scheduled sync (redesign plan D41; Step 6, "Interim
 scheduled sync"). It keeps release `db` current for the dashboard:
 
-- `state-<UTC time>.db.gz`: the database after each run that closed with exit 0 or 2, the newest
+- `state-<UTC time the run started>.db.gz`: the database after each run that closed with exit 0 or 2, the newest
   12 kept. Each run starts from the newest; a release without one fails the run.
-- `dashboard-v2.db.gz`: the dashboard's copy, replaced only when every synced repository's outcome
-  is `complete` and the schema version is 2. The dashboard's Amplify build downloads it.
+- `dashboard-v2.db.gz`: the dashboard's copy, replaced only when every synced repository succeeded
+  (`complete`, with no item failure outside `accepted_failures`), no tracked repository was left
+  unsynced, and the schema version is 2. The dashboard's Amplify build downloads it.
 
 Settings (repository Settings, Secrets and variables, Actions):
 
 | Name | Kind | Meaning |
 |------|------|---------|
 | `SYNC_ENABLED` | variable | `true` turns on the hourly schedule; anything else and scheduled runs do nothing |
-| `SYNC_INTERVAL_HOURS` | variable | Hours between syncs, 1 to 168 (default 2); a run 30 minutes early still counts |
+| `SYNC_INTERVAL_HOURS` | variable | Hours between syncs, 1 to 168 (default 2); a run 30 minutes early still counts. The dashboard warns when its data is more than 8 hours old, so above about 3 hours raise its `staleAfterHours` too |
 | `AMPLIFY_WEBHOOK_URL` | secret | The Amplify incoming webhook for the dashboard's `main` branch; a run that replaces the dashboard's copy fails without it |
 
 A manual run (Actions, sync, Run workflow) always syncs, publishes only from `main`, and takes
-`dry_run` (plan only) and `allow_deletions` (`OWNER/NAME=N` entries for the delete guard). The
-private repositories are skipped until Phase 2 adds a GitHub App (`SKIP` in the workflow). To roll
-back, delete the newer `state-*` assets from the release: the next run starts from the newest one
-left. The `report` job is red when the sync exited 2, the dashboard's copy was held, or nothing
-was published; the `check` step lists why a copy was held.
+`dry_run` (plan only) and `allow_deletions` (one `OWNER/NAME=N` for the delete guard). The
+private repositories are skipped until Phase 2 adds a GitHub App (`SKIP` in the workflow).
+Scheduled runs and manual runs share one concurrency group: a new run waits for a running one
+and replaces a pending one, so a manual run queued behind a long run can be replaced by the next
+hourly run.
+
+To roll back, delete the newer `state-*` assets from the release: the next run starts from the
+newest one left. The dashboard's copy is not rolled back by that; to roll it back too, delete
+`dashboard-v2.db.gz`, upload the chosen state snapshot under that name, and start an Amplify
+build. The `report` job is red when a run that was due exited 2, held the dashboard's copy, or
+published nothing; the `check` step lists why a copy was held.
 
 To run a step of the workflow locally:
 
 ```bash
 uv run python scripts/scheduled_sync.py repos --skip prebid/prebid-agent-skills prebid/prebidjs-releaser prebid/automation-testing
 uv run python scripts/scheduled_sync.py check work/activity.db --after-run 1 --sync-exit 0 --dashboard-version 2 --repo prebid/go-gdpr
-uv run python scripts/scheduled_sync.py snapshot work/activity.db out/state-20261108T141700Z.db.gz
+mkdir -p out && uv run python scripts/scheduled_sync.py snapshot work/activity.db out/state-20261108T141700Z.db.gz
 ```
 
 ## Project Configuration

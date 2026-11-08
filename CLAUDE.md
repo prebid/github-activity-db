@@ -101,9 +101,10 @@ model in source, and `scripts/check_junit.py --same-as` compares two runs of the
   over a run in order and one reversed under another hash seed, in CI
 - The interim scheduled sync (Step 6, D41, Phase 1): `.github/workflows/sync.yml` syncs the
   tracked public repositories every `SYNC_INTERVAL_HOURS` (repository variable, default 2) once
-  `SYNC_ENABLED` is `true`, saves each closed run as `state-<UTC time>.db.gz` on release `db`, and
+  `SYNC_ENABLED` is `true`, saves each run that closes with exit 0 or 2, from `main`, as
+  `state-<UTC time>.db.gz` on release `db`, and
   replaces `dashboard-v2.db.gz` and starts the dashboard's Amplify build when every repository
-  completed; `scripts/scheduled_sync.py` holds its file-reading steps. No migration may refuse a
+  succeeded; `scripts/scheduled_sync.py` holds its file-reading steps. No migration may refuse a
   file that holds rows (5.1, gap 110): published snapshots hold them
 
 **Not implemented yet:** D37 in the sync (Step 3b-2a-3, D38), the REST sampler (Step 3b-2b-1),

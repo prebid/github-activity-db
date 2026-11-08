@@ -23,7 +23,7 @@ from sqlalchemy import insert, update
 
 from github_activity_db.db.models import RepoSyncState
 from github_activity_db.db.schema import SCHEMA_VERSION
-from github_activity_db.tracking import load_tracking_config
+from github_activity_db.tracking import TrackingConfigError, load_tracking_config
 from tests.db.seed import T0, Seed, connect
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -109,9 +109,10 @@ def test_repos_refuses_a_skip_list_that_leaves_nothing(tmp_path: Path) -> None:
 
 
 def test_repos_refuses_a_tracking_file_that_fails_validation(tmp_path: Path) -> None:
-    result = _script("repos", "--config", _config(tmp_path, TRACKING.replace("[coverage]", "")))
-    assert (result.returncode, result.stdout) == (1, "")
-    assert result.stderr.startswith("refused: cannot read tracking.toml: ")
+    config = _config(tmp_path, TRACKING.replace("[coverage]", ""))
+    with pytest.raises(TrackingConfigError) as raised:
+        load_tracking_config(config)
+    _refused(_script("repos", "--config", config), f"cannot read tracking.toml: {raised.value}")
 
 
 def _workflow_skip_list() -> list[str]:
@@ -207,9 +208,9 @@ def test_assets_refuses_a_response_without_an_assets_list(tmp_path: Path) -> Non
 def test_assets_refuses_a_response_that_is_not_json(tmp_path: Path) -> None:
     path = tmp_path / "release.json"
     path.write_text("<html>")
-    result = _script("assets", path)
-    assert (result.returncode, result.stdout) == (1, "")
-    assert result.stderr.startswith("refused: cannot read the release response: ")
+    with pytest.raises(json.JSONDecodeError) as raised:
+        json.loads("<html>")
+    _refused(_script("assets", path), f"cannot read the release response: {raised.value}")
 
 
 def test_assets_refuses_a_keep_below_1(tmp_path: Path) -> None:
@@ -230,7 +231,7 @@ def test_assets_refuses_a_keep_below_1(tmp_path: Path) -> None:
         pytest.param("2", "2026-11-08T13:00:00Z", "true", id="3h"),
         pytest.param("1", "2026-11-08T10:29:59Z", "false", id="1h interval, 29m59s"),
         pytest.param("1", "2026-11-08T10:30:00Z", "true", id="1h interval, 30m"),
-        pytest.param("2", "2026-11-08T09:59:00Z", "false", id="now before the snapshot"),
+        pytest.param("2", "2026-11-08T10:00:00Z", "false", id="now at the snapshot"),
         pytest.param("168", "2026-11-15T09:30:00Z", "true", id="a week less 30m"),
     ],
 )
@@ -239,6 +240,24 @@ def test_due_after_the_interval_less_30_minutes(interval: str, now: str, due: st
         "due", "--interval-hours", interval, "--last", "2026-11-08T10:00:00Z", "--now", now
     )
     assert (result.returncode, result.stdout, result.stderr) == (0, f"due={due}\n", "")
+
+
+def test_due_refuses_a_snapshot_named_after_now() -> None:
+    """A snapshot named in the future would make every run 'not due' until then, silently."""
+    result = _script(
+        "due",
+        "--interval-hours",
+        "2",
+        "--last",
+        "2026-11-08T10:00:00Z",
+        "--now",
+        "2026-11-08T09:59:59Z",
+    )
+    _refused(
+        result,
+        "the newest state snapshot is named 2026-11-08T10:00:00Z, after now "
+        "(2026-11-08T09:59:59Z): no run would be due until then",
+    )
 
 
 @pytest.mark.parametrize("interval", ["0", "169", "", "1.5", "-2", "two"])
@@ -289,10 +308,18 @@ def test_last_run_refuses_a_missing_file_and_does_not_create_it(tmp_path: Path) 
 
 
 def _synced(
-    database: Path, outcomes: dict[str, str | None], *, exit_code: int = 0, status: str = "complete"
+    database: Path,
+    outcomes: dict[str, str | None],
+    *,
+    exit_code: int = 0,
+    running: bool = False,
+    failed_items: frozenset[str] = frozenset(),
 ) -> tuple[int, int]:
     """An earlier closed run, then a run that synced each repository in ``outcomes`` with that
-    outcome (None: stored, last synced by the earlier run). Returns (earlier run, run)."""
+    outcome (None: stored, last synced by the earlier run). As the engine's close does, a
+    repository ``complete`` without failed items gets ``last_success_at`` equal to the run's
+    ``finished_at``; one named in ``failed_items`` keeps the earlier value. A running run has
+    written no exit code and no outcome yet, as ``claim_run`` leaves it. Returns (earlier, run)."""
     with connect(database) as connection:
         seed = Seed(connection)
         earlier = seed.sync_run(status="complete", exit_code=0, finished_at=T0)
@@ -300,18 +327,27 @@ def _synced(
         for name in outcomes:
             connection.execute(
                 insert(RepoSyncState).values(
-                    repository_id=stored[name], last_run_id=earlier, last_outcome="complete"
+                    repository_id=stored[name],
+                    last_run_id=earlier,
+                    last_outcome="complete",
+                    last_success_at=T0,
                 )
             )
-        finished = None if status == "running" else T0 + timedelta(hours=1)
-        run = seed.sync_run(status=status, exit_code=exit_code, finished_at=finished)
+        if running:
+            return earlier, seed.sync_run()
+        finished = T0 + timedelta(hours=1)
+        run = seed.sync_run(status="complete", exit_code=exit_code, finished_at=finished)
         for name, outcome in outcomes.items():
-            if outcome is not None:
-                connection.execute(
-                    update(RepoSyncState)
-                    .where(RepoSyncState.repository_id == stored[name])
-                    .values(last_run_id=run, last_outcome=outcome)
-                )
+            if outcome is None:
+                continue
+            values: dict[str, object] = {"last_run_id": run, "last_outcome": outcome}
+            if outcome == "complete" and name not in failed_items:
+                values["last_success_at"] = finished
+            connection.execute(
+                update(RepoSyncState)
+                .where(RepoSyncState.repository_id == stored[name])
+                .values(**values)
+            )
     return earlier, run
 
 
@@ -383,13 +419,44 @@ def test_check_holds_the_dashboard_copy_for_another_schema_version(
     )
 
 
-def test_check_accepts_a_run_that_exited_2_and_says_so_through_the_outcomes(
+def test_check_publishes_a_run_that_exited_2_when_every_repository_succeeded(
     migrated_database: Path,
 ) -> None:
+    """Exit 2 for a reason outside the synced repositories: each one still succeeded."""
     earlier, run = _synced(migrated_database, {"prebid/Prebid.js": "complete"}, exit_code=2)
     result = _check(migrated_database, earlier, "prebid/Prebid.js", sync_exit=2)
     assert (result.returncode, result.stderr) == (0, "")
     assert result.stdout == f"run_id={run}\npublish_dashboard=true\n"
+
+
+def test_check_holds_the_dashboard_copy_for_a_repository_with_failed_items(
+    migrated_database: Path,
+) -> None:
+    earlier, run = _synced(
+        migrated_database,
+        {"prebid/Prebid.js": "complete", "prebid/go-gdpr": "complete"},
+        exit_code=2,
+        failed_items=frozenset({"prebid/go-gdpr"}),
+    )
+    result = _check(migrated_database, earlier, "prebid/Prebid.js", "prebid/go-gdpr", sync_exit=2)
+    assert (result.returncode, result.stdout) == (0, f"run_id={run}\npublish_dashboard=false\n")
+    assert result.stderr == "dashboard copy held: prebid/go-gdpr: complete, with failed items\n"
+
+
+def test_check_holds_the_dashboard_copy_for_a_tracked_repository_the_run_did_not_sync(
+    migrated_database: Path,
+) -> None:
+    earlier, run = _synced(
+        migrated_database, {"prebid/Prebid.js": "complete", "prebid/openrtb": None}
+    )
+    with connect(migrated_database) as connection:
+        Seed(connection).repository("prebid/retired", is_tracked=False)
+    result = _check(migrated_database, earlier, "prebid/Prebid.js")
+    assert (result.returncode, result.stdout) == (0, f"run_id={run}\npublish_dashboard=false\n")
+    # An untracked stored repository (prebid/retired) is not one the run should have synced.
+    assert result.stderr == (
+        "dashboard copy held: prebid/openrtb: stored and tracked, not synced by this run\n"
+    )
 
 
 def test_check_refuses_when_no_run_is_newer(migrated_database: Path) -> None:
@@ -409,9 +476,7 @@ def test_check_refuses_when_two_runs_are_newer(migrated_database: Path) -> None:
 
 
 def test_check_refuses_a_run_that_is_not_closed(migrated_database: Path) -> None:
-    earlier, run = _synced(
-        migrated_database, {"prebid/Prebid.js": "complete"}, status="running", exit_code=0
-    )
+    earlier, run = _synced(migrated_database, {"prebid/Prebid.js": "complete"}, running=True)
     _refused(
         _check(migrated_database, earlier, "prebid/Prebid.js"),
         f"sync run {run} is not closed (status running)",
@@ -429,6 +494,23 @@ def test_check_refuses_a_run_closed_with_another_exit_code(migrated_database: Pa
 def test_check_refuses_without_a_repository(migrated_database: Path) -> None:
     earlier, _ = _synced(migrated_database, {"prebid/Prebid.js": "complete"})
     _refused(_check(migrated_database, earlier), "check needs at least one --repo")
+
+
+def _not_a_run_record(tmp_path: Path) -> Path:
+    """An SQLite file the test writes with no sync_runs table, as a wrong path would give."""
+    path = tmp_path / "other.db"
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+    return path
+
+
+def test_last_run_and_check_refuse_a_file_without_run_records(tmp_path: Path) -> None:
+    path = _not_a_run_record(tmp_path)
+    _refused(_script("last-run", path), f"{path}: cannot read sync_runs: no such table: sync_runs")
+    _refused(
+        _check(path, 0, "prebid/Prebid.js"),
+        f"{path}: cannot read the run records: no such table: sync_runs",
+    )
 
 
 # snapshot ---------------------------------------------------------------------------------------
@@ -455,6 +537,9 @@ def test_snapshot_writes_a_checked_gzipped_copy(migrated_database: Path, tmp_pat
     assert result.stdout.splitlines() == [
         f"sha256={digest}",
         f"user_version={SCHEMA_VERSION}",
+        "journal=rollback",
+        "integrity_check=ok",
+        "foreign_key_violations=0",
         *(f"{table}={count}" for table, count in counts.items()),
     ]
     assert sorted(path.name for path in out.parent.iterdir()) == [out.name]
@@ -471,12 +556,17 @@ def test_snapshot_gives_the_same_bytes_for_the_same_database(
 ) -> None:
     _seeded(migrated_database)
     outs = []
+    reports = []
     for folder in ("first", "second"):
         out = tmp_path / folder / "state-20261108T141700Z.db.gz"
         out.parent.mkdir()
-        assert _script("snapshot", migrated_database, out).returncode == 0
+        result = _script("snapshot", migrated_database, out)
+        assert (result.returncode, result.stderr) == (0, "")
         outs.append(out.read_bytes())
+        reports.append(result.stdout)
     assert outs[0] == outs[1]
+    assert reports[0] == reports[1]
+    assert reports[0].splitlines()[0] == f"sha256={hashlib.sha256(outs[0]).hexdigest()}"
     assert gzip.decompress(outs[0])[:16] == b"SQLite format 3\x00"
 
 

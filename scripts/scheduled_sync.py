@@ -9,16 +9,18 @@ exits 1 with its reason on stderr when it refuses.
   (``state-<UTC time>.db.gz``), its time, and the snapshots to delete once a new one is uploaded,
   so ``--keep`` remain. A release without a state snapshot is refused: the workflow never starts
   from an empty database.
-- ``due``: whether ``--interval-hours`` have passed between the newest snapshot and ``--now``,
-  less 30 minutes for GitHub's delays in starting a scheduled run.
+- ``due``: whether ``--interval-hours`` have passed between the newest snapshot's run start and
+  ``--now``, less 30 minutes for GitHub's delays in starting a scheduled run; a snapshot named
+  after ``--now`` is refused, since no run would be due until then.
 - ``last-run DATABASE``: the highest ``sync_runs`` id, 0 for none.
 - ``check DATABASE``: refuses unless exactly one ``sync_runs`` row is newer than ``--after-run``,
   it is closed, and its exit code is ``--sync-exit``; then decides whether the dashboard's copy may
-  be replaced: every ``--repo`` stored, last synced by that run with the outcome ``complete``, and
-  ``PRAGMA user_version`` equal to ``--dashboard-version``.
+  be replaced: every ``--repo`` a tracked repository the run succeeded for (outcome ``complete``
+  and ``last_success_at`` the run's ``finished_at``, so no item failure outside
+  ``accepted_failures``), and ``PRAGMA user_version`` equal to ``--dashboard-version``.
 - ``snapshot DATABASE OUT``: a copy written with ``VACUUM INTO``, checked (rollback journal,
   ``integrity_check``, ``foreign_key_check``, the source's ``user_version`` and row counts), then
-  gzipped to ``OUT`` (``*.db.gz``) with a fixed header time.
+  gzipped to ``OUT`` (``*.db.gz``) with a fixed header time; it prints what each check found.
 
 Usage:
     python scripts/scheduled_sync.py repos [--config TOML] [--skip OWNER/NAME ...]
@@ -135,6 +137,11 @@ def is_due(interval_hours: str, last: datetime, now: datetime) -> bool:
             f"--interval-hours must be a whole number from 1 to {MAX_INTERVAL_HOURS}, "
             f"not {interval_hours!r}"
         )
+    if last > now:
+        raise Refusal(
+            f"the newest state snapshot is named {last.strftime(TIME)}, after now "
+            f"({now.strftime(TIME)}): no run would be due until then"
+        )
     return now - last >= timedelta(hours=int(interval_hours)) - TOLERANCE
 
 
@@ -178,8 +185,9 @@ def check_run(
                 (after_run,),
             ).fetchall()
             stored = connection.execute(
-                "SELECT lower(r.full_name), s.last_run_id, s.last_outcome FROM repositories r "
-                "LEFT JOIN repo_sync_state s ON s.repository_id = r.id"
+                "SELECT lower(r.full_name), s.last_run_id, s.last_outcome, s.last_success_at "
+                "FROM repositories r LEFT JOIN repo_sync_state s ON s.repository_id = r.id "
+                "WHERE r.is_tracked"
             ).fetchall()
             ((user_version,),) = connection.execute("PRAGMA user_version")
         except sqlite3.Error as e:
@@ -193,19 +201,32 @@ def check_run(
         raise Refusal(
             f"sync run {run_id} closed with exit code {exit_code}, the sync exited {sync_exit}"
         )
-    by_name = {name: (last_run_id, outcome) for name, last_run_id, outcome in stored}
+    by_name = {name: row for name, *row in stored}
     outcomes: dict[str, str] = {}
     for repo in repos:
         found = by_name.get(repo.lower())
         if found is None:
             outcomes[repo] = "not stored"
-        elif found[0] is None:
+            continue
+        last_run_id, outcome, last_success_at = found
+        if last_run_id is None:
             outcomes[repo] = "never synced"
-        elif found[0] != run_id:
-            outcomes[repo] = f"last synced by run {found[0]}"
+        elif last_run_id != run_id:
+            outcomes[repo] = f"last synced by run {last_run_id}"
+        elif outcome == "complete" and last_success_at != finished_at:
+            # The engine records success only without an item failure outside accepted_failures.
+            outcomes[repo] = "complete, with failed items"
         else:
-            outcomes[repo] = str(found[1])
+            outcomes[repo] = str(outcome)
     holds = [f"{repo}: {outcome}" for repo, outcome in outcomes.items() if outcome != "complete"]
+    # A tracked repository the run did not sync (dropped from tracking.toml or skipped under
+    # --repo, which marks nothing untracked) would carry stale rows into the dashboard's copy.
+    synced = {repo.lower() for repo in repos}
+    holds += [
+        f"{name}: stored and tracked, not synced by this run"
+        for name in sorted(by_name)
+        if name not in synced
+    ]
     if user_version != dashboard_version:
         holds.append(f"schema version {user_version}; the dashboard reads {dashboard_version}")
     return Verdict(int(run_id), outcomes, int(user_version), tuple(holds))
@@ -224,6 +245,10 @@ class Snapshot:
     sha256: str
     user_version: int
     counts: dict[str, int]
+    # What the copy's checks found, printed so a reader (and a test) sees each one ran.
+    journal: str
+    integrity: str
+    foreign_key_violations: int
 
 
 def write_snapshot(database: Path, out: Path) -> Snapshot:
@@ -249,6 +274,7 @@ def write_snapshot(database: Path, out: Path) -> Snapshot:
             copied_counts = _counts(written)
         if integrity != [("ok",)]:
             raise Refusal(f"{copy}: integrity_check answered {integrity[:5]}")
+        # Each check found what a sound copy holds; the values are printed below.
         if violations:
             raise Refusal(f"{copy}: foreign_key_check found {len(violations)} violations")
         if (copied_version, copied_counts) != (user_version, counts):
@@ -272,7 +298,14 @@ def write_snapshot(database: Path, out: Path) -> Snapshot:
         raise
     finally:
         copy.unlink(missing_ok=True)
-    return Snapshot(digest.hexdigest(), int(user_version), counts)
+    return Snapshot(
+        digest.hexdigest(),
+        int(user_version),
+        counts,
+        journal="rollback",
+        integrity=str(integrity[0][0]),
+        foreign_key_violations=len(violations),
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -338,6 +371,9 @@ def run(args: argparse.Namespace) -> list[str]:
     return [
         f"sha256={found_snapshot.sha256}",
         f"user_version={found_snapshot.user_version}",
+        f"journal={found_snapshot.journal}",
+        f"integrity_check={found_snapshot.integrity}",
+        f"foreign_key_violations={found_snapshot.foreign_key_violations}",
         *(f"{table}={count}" for table, count in found_snapshot.counts.items()),
     ]
 
