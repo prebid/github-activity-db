@@ -1,0 +1,358 @@
+"""The steps of the scheduled sync that read files (redesign plan D41, ``sync.yml``).
+
+Each subcommand prints ``key=value`` lines, which the workflow appends to ``$GITHUB_OUTPUT``, and
+exits 1 with its reason on stderr when it refuses.
+
+- ``repos``: the configured repositories in tracking.toml order, except those ``--skip`` names;
+  a ``--skip`` entry tracking.toml does not list is refused, so a stale skip list fails the run.
+- ``assets RELEASE_JSON``: from GitHub's release response, the newest uploaded state snapshot
+  (``state-<UTC time>.db.gz``), its time, and the snapshots to delete once a new one is uploaded,
+  so ``--keep`` remain. A release without a state snapshot is refused: the workflow never starts
+  from an empty database.
+- ``due``: whether ``--interval-hours`` have passed between the newest snapshot and ``--now``,
+  less 30 minutes for GitHub's delays in starting a scheduled run.
+- ``last-run DATABASE``: the highest ``sync_runs`` id, 0 for none.
+- ``check DATABASE``: refuses unless exactly one ``sync_runs`` row is newer than ``--after-run``,
+  it is closed, and its exit code is ``--sync-exit``; then decides whether the dashboard's copy may
+  be replaced: every ``--repo`` stored, last synced by that run with the outcome ``complete``, and
+  ``PRAGMA user_version`` equal to ``--dashboard-version``.
+- ``snapshot DATABASE OUT``: a copy written with ``VACUUM INTO``, checked (rollback journal,
+  ``integrity_check``, ``foreign_key_check``, the source's ``user_version`` and row counts), then
+  gzipped to ``OUT`` (``*.db.gz``) with a fixed header time.
+
+Usage:
+    python scripts/scheduled_sync.py repos [--config TOML] [--skip OWNER/NAME ...]
+    python scripts/scheduled_sync.py assets RELEASE_JSON [--keep N]
+    python scripts/scheduled_sync.py due --interval-hours H --last TIME --now TIME
+    python scripts/scheduled_sync.py last-run DATABASE
+    python scripts/scheduled_sync.py check DATABASE --after-run N --sync-exit C \\
+        --dashboard-version V --repo OWNER/NAME [--repo ...]
+    python scripts/scheduled_sync.py snapshot DATABASE OUT.db.gz
+
+TIME is UTC in the form 2026-11-08T14:17:00Z.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import re
+import shutil
+import sqlite3
+import sys
+from collections.abc import Sequence
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from github_activity_db.tracking import TrackingConfigError, load_tracking_config
+
+STATE = re.compile(r"state-(\d{8}T\d{6}Z)\.db\.gz")
+STATE_TIME = "%Y%m%dT%H%M%SZ"
+TIME = "%Y-%m-%dT%H:%M:%SZ"
+# GitHub may start a scheduled run late; a run this much short of the interval still counts.
+TOLERANCE = timedelta(minutes=30)
+MAX_INTERVAL_HOURS = 168
+SQLITE_MAGIC = b"SQLite format 3\x00"
+# Header bytes 18-19: 1 and 1 for a rollback journal, 2 and 2 for WAL (as check_db_journal.py).
+ROLLBACK_JOURNAL = b"\x01\x01"
+# The row counts the snapshot compares with its source, one query per table.
+COUNTS = {
+    "repositories": "SELECT count(*) FROM repositories",
+    "pull_requests": "SELECT count(*) FROM pull_requests",
+    "github_users": "SELECT count(*) FROM github_users",
+    "sync_runs": "SELECT count(*) FROM sync_runs",
+}
+
+
+class Refusal(Exception):
+    """A subcommand refuses its input; the message says why."""
+
+
+def tracked_repositories(config: Path | None, skip: Sequence[str]) -> list[str]:
+    try:
+        names = load_tracking_config(config).full_names
+    except TrackingConfigError as e:
+        raise Refusal(f"cannot read tracking.toml: {e}") from None
+    configured = {name.lower() for name in names}
+    unknown = [entry for entry in skip if entry.lower() not in configured]
+    if unknown:
+        listed = ", ".join(unknown)
+        raise Refusal(f"--skip names a repository tracking.toml does not list: {listed}")
+    skipped = {entry.lower() for entry in skip}
+    kept = [name for name in names if name.lower() not in skipped]
+    if not kept:
+        raise Refusal("--skip leaves no repository to sync")
+    return kept
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseAssets:
+    latest: str
+    latest_at: datetime
+    prune: tuple[str, ...]
+
+
+def release_assets(release: object, keep: int) -> ReleaseAssets:
+    if keep < 1:
+        raise Refusal("--keep must be 1 or more")
+    assets = release.get("assets") if isinstance(release, dict) else None
+    if not isinstance(assets, list):
+        raise Refusal("the release response has no assets list")
+    uploaded: list[str] = []
+    unfinished: list[str] = []
+    for asset in assets:
+        name = asset.get("name") if isinstance(asset, dict) else None
+        if not isinstance(name, str) or STATE.fullmatch(name) is None:
+            continue
+        # An upload that failed part way leaves an asset in a state other than "uploaded".
+        (uploaded if asset.get("state") == "uploaded" else unfinished).append(name)
+    if not uploaded:
+        raise Refusal("the release holds no uploaded state snapshot (state-<UTC time>.db.gz)")
+    uploaded.sort()
+    latest = uploaded[-1]
+    match = STATE.fullmatch(latest)
+    assert match is not None
+    latest_at = datetime.strptime(match.group(1), STATE_TIME).replace(tzinfo=UTC)
+    # After the next upload, the newest keep - 1 of these and the new one remain.
+    prune = uploaded[: max(0, len(uploaded) - (keep - 1))]
+    return ReleaseAssets(latest, latest_at, tuple(sorted(unfinished) + prune))
+
+
+def parse_time(value: str, option: str) -> datetime:
+    try:
+        return datetime.strptime(value, TIME).replace(tzinfo=UTC)
+    except ValueError:
+        raise Refusal(f"{option} must be UTC like 2026-11-08T14:17:00Z, not {value!r}") from None
+
+
+def is_due(interval_hours: str, last: datetime, now: datetime) -> bool:
+    if not interval_hours.isdigit() or not 1 <= int(interval_hours) <= MAX_INTERVAL_HOURS:
+        raise Refusal(
+            f"--interval-hours must be a whole number from 1 to {MAX_INTERVAL_HOURS}, "
+            f"not {interval_hours!r}"
+        )
+    return now - last >= timedelta(hours=int(interval_hours)) - TOLERANCE
+
+
+def open_read_only(database: Path) -> sqlite3.Connection:
+    """A read-only connection; a missing file is refused, never created."""
+    if not database.is_file():
+        raise Refusal(f"{database}: no such database file")
+    return sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
+
+
+def last_run(database: Path) -> int:
+    with closing(open_read_only(database)) as connection:
+        try:
+            ((highest,),) = connection.execute("SELECT COALESCE(MAX(id), 0) FROM sync_runs")
+        except sqlite3.Error as e:
+            raise Refusal(f"{database}: cannot read sync_runs: {e}") from None
+    return int(highest)
+
+
+@dataclass(frozen=True, slots=True)
+class Verdict:
+    run_id: int
+    outcomes: dict[str, str]
+    user_version: int
+    holds: tuple[str, ...]
+
+    @property
+    def publish_dashboard(self) -> bool:
+        return not self.holds
+
+
+def check_run(
+    database: Path, after_run: int, sync_exit: int, dashboard_version: int, repos: Sequence[str]
+) -> Verdict:
+    if not repos:
+        raise Refusal("check needs at least one --repo")
+    with closing(open_read_only(database)) as connection:
+        try:
+            runs = connection.execute(
+                "SELECT id, status, exit_code, finished_at FROM sync_runs WHERE id > ? ORDER BY id",
+                (after_run,),
+            ).fetchall()
+            stored = connection.execute(
+                "SELECT lower(r.full_name), s.last_run_id, s.last_outcome FROM repositories r "
+                "LEFT JOIN repo_sync_state s ON s.repository_id = r.id"
+            ).fetchall()
+            ((user_version,),) = connection.execute("PRAGMA user_version")
+        except sqlite3.Error as e:
+            raise Refusal(f"{database}: cannot read the run records: {e}") from None
+    if len(runs) != 1:
+        raise Refusal(f"expected exactly one sync run newer than {after_run}, found {len(runs)}")
+    ((run_id, status, exit_code, finished_at),) = runs
+    if status == "running" or finished_at is None:
+        raise Refusal(f"sync run {run_id} is not closed (status {status})")
+    if exit_code != sync_exit:
+        raise Refusal(
+            f"sync run {run_id} closed with exit code {exit_code}, the sync exited {sync_exit}"
+        )
+    by_name = {name: (last_run_id, outcome) for name, last_run_id, outcome in stored}
+    outcomes: dict[str, str] = {}
+    for repo in repos:
+        found = by_name.get(repo.lower())
+        if found is None:
+            outcomes[repo] = "not stored"
+        elif found[0] is None:
+            outcomes[repo] = "never synced"
+        elif found[0] != run_id:
+            outcomes[repo] = f"last synced by run {found[0]}"
+        else:
+            outcomes[repo] = str(found[1])
+    holds = [f"{repo}: {outcome}" for repo, outcome in outcomes.items() if outcome != "complete"]
+    if user_version != dashboard_version:
+        holds.append(f"schema version {user_version}; the dashboard reads {dashboard_version}")
+    return Verdict(int(run_id), outcomes, int(user_version), tuple(holds))
+
+
+def _counts(connection: sqlite3.Connection) -> dict[str, int]:
+    counts = {}
+    for table, query in COUNTS.items():
+        ((count,),) = connection.execute(query)
+        counts[table] = int(count)
+    return counts
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    sha256: str
+    user_version: int
+    counts: dict[str, int]
+
+
+def write_snapshot(database: Path, out: Path) -> Snapshot:
+    if not out.name.endswith(".db.gz"):
+        raise Refusal(f"{out}: the snapshot's name must end in .db.gz")
+    copy = out.with_suffix("")
+    for path in (out, copy):
+        if path.exists():
+            raise Refusal(f"{path} already exists")
+    try:
+        with closing(open_read_only(database)) as source:
+            ((user_version,),) = source.execute("PRAGMA user_version")
+            counts = _counts(source)
+            source.execute("VACUUM INTO ?", (str(copy),))
+        with copy.open("rb") as handle:
+            header = handle.read(100)
+        if not header.startswith(SQLITE_MAGIC) or header[18:20] != ROLLBACK_JOURNAL:
+            raise Refusal(f"{copy}: not an SQLite database in rollback-journal mode")
+        with closing(open_read_only(copy)) as written:
+            integrity = written.execute("PRAGMA integrity_check").fetchall()
+            violations = written.execute("PRAGMA foreign_key_check").fetchall()
+            ((copied_version,),) = written.execute("PRAGMA user_version")
+            copied_counts = _counts(written)
+        if integrity != [("ok",)]:
+            raise Refusal(f"{copy}: integrity_check answered {integrity[:5]}")
+        if violations:
+            raise Refusal(f"{copy}: foreign_key_check found {len(violations)} violations")
+        if (copied_version, copied_counts) != (user_version, counts):
+            raise Refusal(
+                f"{copy}: user_version {copied_version} and counts {copied_counts} differ from "
+                f"the source's {user_version} and {counts}"
+            )
+        digest = hashlib.sha256()
+        with copy.open("rb") as raw, out.open("wb") as target:
+            # mtime=0: the gzip header holds no time, so the same copy gives the same bytes.
+            with gzip.GzipFile(filename=copy.name, mode="wb", fileobj=target, mtime=0) as packed:
+                shutil.copyfileobj(raw, packed)
+        with out.open("rb") as written_out:
+            for block in iter(lambda: written_out.read(1 << 20), b""):
+                digest.update(block)
+    except (sqlite3.Error, OSError) as e:
+        out.unlink(missing_ok=True)
+        raise Refusal(f"{database}: {e}") from None
+    except Refusal:
+        out.unlink(missing_ok=True)
+        raise
+    finally:
+        copy.unlink(missing_ok=True)
+    return Snapshot(digest.hexdigest(), int(user_version), counts)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="The steps of the scheduled sync that read files.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    repos = commands.add_parser("repos")
+    repos.add_argument("--config", type=Path)
+    repos.add_argument("--skip", nargs="*", default=[])
+    assets = commands.add_parser("assets")
+    assets.add_argument("release", type=Path)
+    assets.add_argument("--keep", type=int, default=12)
+    due = commands.add_parser("due")
+    due.add_argument("--interval-hours", required=True)
+    due.add_argument("--last", required=True)
+    due.add_argument("--now", required=True)
+    last = commands.add_parser("last-run")
+    last.add_argument("database", type=Path)
+    check = commands.add_parser("check")
+    check.add_argument("database", type=Path)
+    check.add_argument("--after-run", type=int, required=True)
+    check.add_argument("--sync-exit", type=int, required=True)
+    check.add_argument("--dashboard-version", type=int, required=True)
+    check.add_argument("--repo", action="append", default=[])
+    snapshot = commands.add_parser("snapshot")
+    snapshot.add_argument("database", type=Path)
+    snapshot.add_argument("out", type=Path)
+    return parser
+
+
+def run(args: argparse.Namespace) -> list[str]:
+    """The ``key=value`` lines a subcommand prints."""
+    if args.command == "repos":
+        return [f"repos={' '.join(tracked_repositories(args.config, args.skip))}"]
+    if args.command == "assets":
+        try:
+            release = json.loads(args.release.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise Refusal(f"cannot read the release response: {e}") from None
+        found = release_assets(release, args.keep)
+        return [
+            f"latest_state={found.latest}",
+            f"latest_state_at={found.latest_at.strftime(TIME)}",
+            f"prune={' '.join(found.prune)}",
+        ]
+    if args.command == "due":
+        due = is_due(
+            args.interval_hours, parse_time(args.last, "--last"), parse_time(args.now, "--now")
+        )
+        return [f"due={'true' if due else 'false'}"]
+    if args.command == "last-run":
+        return [f"last_run={last_run(args.database)}"]
+    if args.command == "check":
+        verdict = check_run(
+            args.database, args.after_run, args.sync_exit, args.dashboard_version, args.repo
+        )
+        for hold in verdict.holds:
+            print(f"dashboard copy held: {hold}", file=sys.stderr)
+        return [
+            f"run_id={verdict.run_id}",
+            f"publish_dashboard={'true' if verdict.publish_dashboard else 'false'}",
+        ]
+    found_snapshot = write_snapshot(args.database, args.out)
+    return [
+        f"sha256={found_snapshot.sha256}",
+        f"user_version={found_snapshot.user_version}",
+        *(f"{table}={count}" for table, count in found_snapshot.counts.items()),
+    ]
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        lines = run(args)
+    except Refusal as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 1
+    for line in lines:
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -99,14 +99,21 @@ model in source, and `scripts/check_junit.py --same-as` compares two runs of the
   refuses network connections, host-name lookups, the real clocks, and the unseeded random source
   in every test; `tests/test_suite_rules.py`'s source rules; `scripts/check_junit.py --same-as`
   over a run in order and one reversed under another hash seed, in CI
+- The interim scheduled sync (Step 6, D41, Phase 1): `.github/workflows/sync.yml` syncs the
+  tracked public repositories every `SYNC_INTERVAL_HOURS` (repository variable, default 2) once
+  `SYNC_ENABLED` is `true`, saves each closed run as `state-<UTC time>.db.gz` on release `db`, and
+  replaces `dashboard-v2.db.gz` and starts the dashboard's Amplify build when every repository
+  completed; `scripts/scheduled_sync.py` holds its file-reading steps. No migration may refuse a
+  file that holds rows (5.1, gap 110): published snapshots hold them
 
 **Not implemented yet:** D37 in the sync (Step 3b-2a-3, D38), the REST sampler (Step 3b-2b-1),
-and `verify` (Step 3b-2b-2). The tracked `github_activity.db` stays
-frozen at the first schema (D26).
+`verify` (Step 3b-2b-2), and the private repositories in the scheduled sync (D41 Phase 2). The
+tracked `github_activity.db` stays frozen at the first schema (D26).
 
 **Planned in the redesign plan:** D37 in the sync (Step 3b-2a-3), the REST sampler (Step
 3b-2b-1), and verify (Step 3b-2b-2); GitHub Issues, closing-issue links, and default-branch
-activity (Step 4); the full bootstrap (Step 5); scheduled sync and release publication (Step 6).
+activity (Step 4); the full bootstrap (Step 5); the private repositories with a GitHub App (D41
+Phase 2) and the rest of Step 6.
 
 **Out of Scope (Future):**
 - Webhooks / real-time sync
