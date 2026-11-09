@@ -181,7 +181,7 @@ Pull requests in coverage: open ones, ones merged on or after the coverage floor
 | `body` | consumer | Description, empty when there is none (D19) |
 | `author_id` | consumer | Row id of the author's account; null when GitHub returned no author and the row had none stored |
 | `author_reported` | consumer | 1 when GitHub returned an author in the row's latest hydration; 0 when it returned none, `author_id` then being a reference kept from earlier or null (D28) |
-| `author_association` | consumer | GitHub's current `authorAssociation` (`MEMBER`, `CONTRIBUTOR`, ...), which GitHub computes when read |
+| `author_association` | consumer | GitHub's current `authorAssociation` (`MEMBER`, `CONTRIBUTOR`, ...), which GitHub computes when read; published files hold the public view, read without a member's token (D41) |
 | `created_at` | consumer | GitHub's `createdAt` |
 | `merged_at` | consumer | GitHub's `mergedAt`; set exactly when `state` is `MERGED` |
 | `closed_at` | consumer | GitHub's `closedAt`; set for every `CLOSED` or `MERGED` row (plan 5.3 step 5) |
@@ -265,7 +265,7 @@ order (D6), so `submitted_at` gives that order. No review text (D24).
 | `editor_id` | consumer | Row id of the account GitHub lists as the last editor; null when GitHub returns none |
 | `includes_created_edit` | consumer | GitHub's `includesCreatedEdit` |
 | `commit_oid` | consumer | Oid of the review's `commit`; null when GitHub returns none |
-| `author_association` | consumer | GitHub's `authorAssociation` when the pull request was hydrated |
+| `author_association` | consumer | GitHub's `authorAssociation` when the pull request was hydrated; published files hold the public view, read without a member's token (D41) |
 | `author_can_push_to_repository` | consumer | GitHub's `authorCanPushToRepository` when the pull request was hydrated |
 | `inline_comments_total` | consumer | GitHub's `comments.totalCount` for the review: its inline comments (D5) |
 
@@ -288,7 +288,7 @@ Conversation comments, one row each, without their text (D5, D24).
 | `editor_id` | consumer | Row id of the account GitHub lists as the last editor; null when GitHub returns none |
 | `created_via_email` | consumer | GitHub's `createdViaEmail` |
 | `includes_created_edit` | consumer | GitHub's `includesCreatedEdit` |
-| `author_association` | consumer | GitHub's `authorAssociation` when the pull request was hydrated |
+| `author_association` | consumer | GitHub's `authorAssociation` when the pull request was hydrated; published files hold the public view, read without a member's token (D41) |
 
 ### `pr_commits`
 
@@ -552,7 +552,7 @@ One row per stored review.
 | `last_edited_at` | consumer | GitHub's `lastEditedAt` |
 | `includes_created_edit` | consumer | GitHub's `includesCreatedEdit` |
 | `commit_oid` | consumer | Oid of the review's commit |
-| `author_association` | consumer | GitHub's `authorAssociation` when hydrated |
+| `author_association` | consumer | GitHub's `authorAssociation` when hydrated; published files hold the public view, read without a member's token (D41) |
 | `author_can_push_to_repository` | consumer | GitHub's `authorCanPushToRepository` when hydrated |
 | `inline_comments_total` | consumer | GitHub's count of the review's inline comments |
 | `reviewer_reported` | consumer | 1 when GitHub returned the reviewer in the latest hydration |
@@ -587,7 +587,7 @@ One row per stored conversation comment.
 | `last_edited_at` | consumer | GitHub's `lastEditedAt` |
 | `created_via_email` | consumer | GitHub's `createdViaEmail` |
 | `includes_created_edit` | consumer | GitHub's `includesCreatedEdit` |
-| `author_association` | consumer | GitHub's `authorAssociation` when hydrated |
+| `author_association` | consumer | GitHub's `authorAssociation` when hydrated; published files hold the public view, read without a member's token (D41) |
 | `author_reported` | consumer | 1 when GitHub returned the author in the latest hydration |
 | `author_github_id` | consumer | The author's numeric id |
 | `author_node_id` | consumer | The author's node id |

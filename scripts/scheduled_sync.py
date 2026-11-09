@@ -10,9 +10,10 @@ exits 1 with its reason on stderr when it refuses.
   it no longer lists untracked. A ``--skip`` entry tracking.toml does not list is refused, so a
   stale skip list fails the run.
 - ``assets RELEASE_JSON``: from GitHub's release response, the newest uploaded state snapshot
-  (``state-<UTC time>.db.gz``), its time, and the snapshots to delete once a new one is uploaded,
-  so ``--keep`` remain. A release without a state snapshot is refused: the workflow never starts
-  from an empty database.
+  (``state-<UTC time>.db.gz``) and its time. A release without a state snapshot is refused, and
+  so is a state snapshot whose name is not a UTC time: no run creates its own empty database. (The
+  one empty database D41's rebuild starts from is a state snapshot an operator uploads.) Which
+  snapshots to delete is not decided here: the publish job reads that from the release itself.
 - ``due``: whether ``--interval-hours`` have passed between the newest snapshot's run start and
   ``--now``, less 30 minutes for GitHub's delays in starting a scheduled run; a snapshot named
   after ``--now`` is refused, since no run would be due until then.
@@ -31,7 +32,7 @@ exits 1 with its reason on stderr when it refuses.
 Usage:
     python scripts/scheduled_sync.py public-config --out TOML [--config TOML] \\
         [--skip OWNER/NAME ...]
-    python scripts/scheduled_sync.py assets RELEASE_JSON [--keep N]
+    python scripts/scheduled_sync.py assets RELEASE_JSON
     python scripts/scheduled_sync.py due --interval-hours H --last TIME --now TIME
     python scripts/scheduled_sync.py last-run DATABASE
     python scripts/scheduled_sync.py check DATABASE --after-run N --sync-exit C \\
@@ -162,33 +163,29 @@ def public_config(config: Path | None, skip: Sequence[str], out: Path) -> list[s
 class ReleaseAssets:
     latest: str
     latest_at: datetime
-    prune: tuple[str, ...]
 
 
-def release_assets(release: object, keep: int) -> ReleaseAssets:
-    if keep < 1:
-        raise Refusal("--keep must be 1 or more")
+def release_assets(release: object) -> ReleaseAssets:
     assets = release.get("assets") if isinstance(release, dict) else None
     if not isinstance(assets, list):
         raise Refusal("the release response has no assets list")
-    uploaded: list[str] = []
-    unfinished: list[str] = []
+    uploaded: dict[str, datetime] = {}
     for asset in assets:
         name = asset.get("name") if isinstance(asset, dict) else None
-        if not isinstance(name, str) or STATE.fullmatch(name) is None:
-            continue
+        match = STATE.fullmatch(name) if isinstance(name, str) else None
         # An upload that failed part way leaves an asset in a state other than "uploaded".
-        (uploaded if asset.get("state") == "uploaded" else unfinished).append(name)
+        if match is None or asset.get("state") != "uploaded":
+            continue
+        try:
+            uploaded[match.string] = datetime.strptime(match.group(1), STATE_TIME).replace(
+                tzinfo=UTC
+            )
+        except ValueError:
+            raise Refusal(f"{name}: the state snapshot's name is not a UTC time") from None
     if not uploaded:
         raise Refusal("the release holds no uploaded state snapshot (state-<UTC time>.db.gz)")
-    uploaded.sort()
-    latest = uploaded[-1]
-    match = STATE.fullmatch(latest)
-    assert match is not None
-    latest_at = datetime.strptime(match.group(1), STATE_TIME).replace(tzinfo=UTC)
-    # After the next upload, the newest keep - 1 of these and the new one remain.
-    prune = uploaded[: max(0, len(uploaded) - (keep - 1))]
-    return ReleaseAssets(latest, latest_at, tuple(sorted(unfinished) + prune))
+    latest = max(uploaded)
+    return ReleaseAssets(latest, uploaded[latest])
 
 
 def parse_time(value: str, option: str) -> datetime:
@@ -391,7 +388,6 @@ def _parser() -> argparse.ArgumentParser:
     public.add_argument("--out", type=Path, required=True)
     assets = commands.add_parser("assets")
     assets.add_argument("release", type=Path)
-    assets.add_argument("--keep", type=int, default=12)
     due = commands.add_parser("due")
     due.add_argument("--interval-hours", required=True)
     due.add_argument("--last", required=True)
@@ -420,12 +416,8 @@ def run(args: argparse.Namespace) -> list[str]:
             release = json.loads(args.release.read_text(encoding="utf-8"))
         except (OSError, ValueError) as e:
             raise Refusal(f"cannot read the release response: {e}") from None
-        found = release_assets(release, args.keep)
-        return [
-            f"latest_state={found.latest}",
-            f"latest_state_at={found.latest_at.strftime(TIME)}",
-            f"prune={' '.join(found.prune)}",
-        ]
+        found = release_assets(release)
+        return [f"latest_state={found.latest}", f"latest_state_at={found.latest_at.strftime(TIME)}"]
     if args.command == "due":
         due = is_due(
             args.interval_hours, parse_time(args.last, "--last"), parse_time(args.now, "--now")

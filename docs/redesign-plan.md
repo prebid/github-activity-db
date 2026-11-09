@@ -65,7 +65,7 @@ Within scope the database collects and distinguishes data and never interprets i
 | D6 | Stored dates: PR created, merged, closed, published, and last edited; issue created and closed; review created, submitted, published, updated, and last edited; comment created, published, updated, and last edited; commit authored (the git author date, set by the committer's client), and a default-branch commit also committed (D30); repository created, updated, pushed, and archived; label created and updated; account created and updated; organization archived (D31); activity event time (D30). Review ids do not follow submission order (section 7, "Review order"), so submission order comes from `submitted_at`. |
 | D7 | No timeline history. The database mirrors GitHub's current state: a value GitHub changes is overwritten, except that a null actor never replaces a reference D28 keeps (the row's `*_reported` column records it); a child row a re-hydration no longer returns is removed (5.3 step 6); an item GitHub no longer lists is removed (5.3 step 7). History the database could keep instead is later work (section 9). |
 | D8 | Labels are stored as currently applied, with no history, by name and GitHub's label id; each repository's current label set is stored with its color, description, and default flag. |
-| D9 | The database file is published as a GitHub release asset. Data from the private tracked repositories (`prebid-agent-skills`, and from 2026-10-18 `prebidjs-releaser` and `automation-testing`, D13) is included. The release is in the public repository `prebid/github-activity-db`, so every asset is world-readable, private-repository rows included; that is accepted (the data is not proprietary, and the maintainer may make `prebid-agent-skills` public). The release is the only published copy: no hosted database server is run, since its storage is not worth the cost (the maintainer, 2026-10-18); each consumer downloads the latest snapshot and queries its own copy (5.6, "Consumer access"). |
+| D9 | The database file is published as a GitHub release asset. Data from the private tracked repositories (`prebid-agent-skills`, and from 2026-10-18 `prebidjs-releaser` and `automation-testing`, D13) is included. The release is in the public repository `prebid/github-activity-db`, so every asset is world-readable, private-repository rows included; that is accepted (the data is not proprietary, and the maintainer may make `prebid-agent-skills` public). What GitHub shows only an organization's members is not accepted: from D41's rebuild on, a published `author_association` is the public view, read without a member's token. The release is the only published copy: no hosted database server is run, since its storage is not worth the cost (the maintainer, 2026-10-18); each consumer downloads the latest snapshot and queries its own copy (5.6, "Consumer access"). |
 | D10 | The scheduled sync authenticates as a GitHub App installed on the `prebid` organization. Until D41's Phase 2, the interim sync uses the workflow's own token and skips the private repositories (D41). |
 | D11 | The scheduled sync runs every 6 hours. For the interim sync, superseded on 2026-11-08 by D41: the interval is a repository variable, 2 hours by default. Step 6's re-plan of 5.6 adopts it; until then 5.6's 6-hour schedule, 28-pair retention, and 13-hour staleness rule describe Step 6's design, not the running sync. |
 | D12 | `classify_tags` and `ai_summary` are removed. AI enrichment is out of scope (section 1); where its output would live is decided when it is planned, apart from GitHub's facts (D29). |
@@ -97,7 +97,7 @@ Within scope the database collects and distinguishes data and never interprets i
 | D38 | Decisions of 2026-10-21 applying D37 to the sync and to the steps not yet built (gaps 98-110). The sync exits 2 when a 24-hour account refresh fails, when the run reaches its deadline, and when a hydration contradicts the run's own index after one retry (Step 3b-2a-3); the failures a batch made final before a deadline are recorded, not left pending. An `accepted_failures` entry accepts one error class and one cause, the first line of the failure's message, of an item, an account's refresh, or from Step 4b a compare, so a permanent failure can be accepted without turning every run red while a new cause is not. A PR with more closing links than the index carries is hydrated every run. Every node id a sighting, a lookup, or a commit link reports for a stored account is stored, and `sync_runs` records the `--repo` filter, each configured entry's `github_id`, and its first commit-link lookups and those GitHub answered `NOT_FOUND`. The source refuses what it cannot read (gap 104), and the run records refuse what they cannot write and mark `-unknown` what they cannot determine (gap 105). Step 4b marks a compare file list at GitHub's 300-file cap and counts it in verify's report and the manifest, completes an activity read only at the floor or at the log's first event, as a read in ascending order finds it, fails a history read whose count still differs after a rescan, and records a compare that still fails, which an entry can accept. Step 5 measures which edits leave `updatedAt` unchanged. Step 6 compares the App's reads with the token's before any App run publishes to `db`, pins the database file the job checked, tests that every exit-code `if:` compares a non-empty string, and ties a snapshot to the job's own sync. A schedule that stops is the one silent case this repository cannot see: no run starts, so nothing turns red; 5.6 states the staleness rule a consumer applies, and building it belongs to the dashboard's integration (section 9). Left as they are, because the stored data already says what happened: a commit-linked account a lookup answers `NOT_FOUND` (D28; now counted per run and in the manifest, and from Step 6a a run whose `links_not_found` exceeds the share of its `link_lookups` Step 5 sets, with at least Step 5's minimum number of lookups, exits 2 (an account an earlier lookup answered `NOT_FOUND` counted in neither), since a lookup form GitHub stopped resolving would look the same per link), a compare at GitHub's 300-file cap and one GitHub refuses (marked by `files_at_cap` and `http_status`, counted in verify's report and the manifest), a REST git author without a name or email (stored null, as GitHub reports none), deletions recorded as a count (`items_deleted`, and from Step 4b `events_deleted` and `history_commits_deleted`; the snapshots retained for 7 days hold the identities; older ones are not kept), which accounts failed a refresh (printed; the count is stored, the run is red unless an account entry accepts the failure, and the accounts are retried), an `author_association` difference (verify reports it as drift with its own count: GitHub computes association when read and changes it without moving `updatedAt`, section 7, so no read tells a change from a defect), and the merge state as of `hydrated_at` (D32). New tables and columns of GitHub-derived data on a populated file follow gap 110's rule (5.1). |
 | D39 | Decision of 2026-10-21 (the maintainer), clarified on 2026-10-22: the first wording also banned negative tests, and Step 3b-2a-2d removed some; under the clarification it keeps them, except the six it names. No mutation testing, under any name: the code under test and the checks are never changed, on disk or in memory, to see whether a test notices. No false content is planted in the project's real files or documents (the plan, a document, review material, a tracked lock or database) to see whether a check or a reviewer catches it, and no reviewer or agent is scored on how many seeded flaws it finds. Negative tests are expected: a test builds its own invalid or failing input on purpose (a sample test that fails, an invalid configuration, a malformed or edited copy of a file or database in its temporary directory, a test-only revision that raises, a stub or fake that raises, a recorded GitHub response changed in memory) and feeds it to the unchanged code. Each test asserts the exact result. Every check is tested on both sides, and its passing side states the exact count of the rows, files, or values it compared, so it cannot pass on nothing. A fix comes with a regression test that fails against the parent commit's code. |
 | D40 | Decision of 2026-10-22 (the maintainer). Tests are software that gives the same result every time. The same code gives every test the same outcome on any machine, on any date, and in any run order: a test, and every code path it runs, reads no wall clock (a fixed clock such as `FakeClock` stands in), reaches no network (GitHub answers from recordings and stubs), uses no unseeded randomness, depends on no state outside its own temporary directory, the repository, and the session's database template, and bounds every wait with a timeout. A test exercises code and asserts on what the code returns, writes, or exits with: where the code gives a structured value (an exit code, rows, parsed fields, an exception's class and fields), the test asserts on it rather than on printed wording, and no test checks the wording of a document. Where a test needs an input the code cannot easily be given, the project builds software that produces it (a fake clock, the scenario model, the replay, a recorder mode) or the test builds the input itself (D39); no test changes the project's real files. Evidence is what software reproduces: an acceptance criterion names a test, a check, or a command whose output shows it, and a search of text, a reading, or a review finds work to do but is never acceptance. `tests/determinism.py` refuses network connections, host-name lookups, the real clocks, and the unseeded random source in every test, `tests/test_suite_rules.py` enforces the rules it can model in source, and `scripts/check_junit.py --same-as` compares two runs of the suite test by test, which CI runs in two orders under two hash seeds (Step 3b-2a-2d). |
-| D41 | Decision of 2026-11-08 (the maintainer): the dashboard (`prebid/repo-activity-dashboard`) reads this database before Step 6 completes, through an interim scheduled sync (Step 6, "Interim scheduled sync"). `.github/workflows/sync.yml` runs hourly and syncs when `SYNC_INTERVAL_HOURS` (a repository variable, default 2, superseding D11) have passed since the newest state snapshot on release `db`. Each run starts from that snapshot (`state-<UTC time its run started>.db.gz`; a release without one fails the run, so no run starts from an empty file) and saves every run that closes with exit 0 or 2 as a new state snapshot, the newest 12 kept, so a time-limited run keeps its progress and a bad run can be rolled back. The dashboard reads a separate asset, `dashboard-v<schema version>.db.gz`, replaced only when every repository the run synced succeeded (the outcome `complete`, with no item failure outside `accepted_failures`), no tracked repository was left unsynced, and the file's `user_version` is the one in the name, after which the run starts an Amplify build; otherwise the dashboard keeps its last copy and the run is red. Phase 1 syncs the tracked public repositories with the workflow's own token, on a copy of `tracking.toml` without `prebid-agent-skills`, `prebidjs-releaser`, and `automation-testing` and with no `--repo`, so D27 marks a stored repository the copy no longer lists untracked; Phase 2 adds them with D10's GitHub App and syncs `tracking.toml` itself. The interim sync publishes without `verify` (D25) until Step 6 is re-planned on it (5.6). Because state snapshots are published from its first run, no later migration refuses a file that holds rows (5.1, gap 110). Assets are world-readable, as D9 accepts. |
+| D41 | Decision of 2026-11-08 (the maintainer): the dashboard (`prebid/repo-activity-dashboard`) reads this database before Step 6 completes, through an interim scheduled sync (Step 6, "Interim scheduled sync"). `.github/workflows/sync.yml` runs hourly and syncs when `SYNC_INTERVAL_HOURS` (a repository variable, default 2, superseding D11) have passed since the newest state snapshot on release `db`. Each run starts from that snapshot (`state-<UTC time its run started>.db.gz`; a release without one fails the run, so no run creates an empty file; the one empty database a run starts from is the first state snapshot the rebuild uploads, Step 6, "Interim scheduled sync", rollout step 2) and saves every run that closes with exit 0 or 2 as a new state snapshot, the newest 12 kept, so a time-limited run keeps its progress and a bad run can be rolled back. The dashboard reads a separate asset, `dashboard-v<schema version>.db.gz`, replaced only when every repository the run synced succeeded (the outcome `complete`, with no item failure outside `accepted_failures`), no tracked repository was left unsynced, and the file's `user_version` is the one in the name, after which the run starts an Amplify build; otherwise the dashboard keeps its last copy and the run is red. Phase 1 syncs the tracked public repositories with the workflow's own token, on a copy of `tracking.toml` without `prebid-agent-skills`, `prebidjs-releaser`, and `automation-testing` and with no `--repo`, so D27 marks a stored repository the copy no longer lists untracked; Phase 2 adds them with D10's GitHub App and syncs `tracking.toml` itself. The interim sync publishes without `verify` (D25) until Step 6 is re-planned on it (5.6). Because state snapshots are published from its first run, no later migration refuses a file that holds rows (5.1, gap 110). Assets are world-readable, as D9 accepts. Only the workflow's own token, or Phase 2's App without the Members permission, reads what is published, so `author_association` is the public view; a file a member's token synced is never uploaded (decision of 2026-11-08, after the maintainer's database, published that day, disclosed 102 private memberships). |
 
 ## 3. Coverage rule
 
@@ -2416,16 +2416,21 @@ at a time, workflow-wide, in three jobs:
   start, so the next run is due an interval after this one started, and
   writes the snapshot with `VACUUM INTO`, checked for the rollback journal, `integrity_check`,
   `foreign_key_check`, the source's `user_version`, and its row counts.
-- `publish` (contents write, from `main` only; no checkout, project code, or PyPI dependency):
-  first renames a `dashboard-v2.db.gz.new` that an interrupted replacement left alone; uploads the
-  new state snapshot under its own name, refusing one not newer than the newest published (a
+- `publish` (contents write, from `main` only; no checkout, project code, or PyPI dependency; it
+  takes from `sync` only the snapshot, its name, and whether the dashboard's copy may be
+  replaced, and reads what it deletes from the release itself): first renames a
+  `dashboard-v2.db.gz.new` that an interrupted replacement left alone; uploads the new state
+  snapshot under its own name, replacing an upload of it that failed part way, and refusing a
+  name that is not a UTC time up to its own clock or not newer than the newest published (a
   re-run of an older run); when allowed, uploads the dashboard's copy as
   `dashboard-v2.db.gz.new`, deletes the old copy, and renames the new one, so the copy is missing
   only between a delete and a rename, and at once starts the Amplify build through the
-  `AMPLIFY_WEBHOOK_URL` secret, failing when it is not set; then deletes the state snapshots
-  beyond the newest 12 and any left in a state other than `uploaded`, and commits
-  `data/last-sync.json` through the contents API when `main` has had no commit for 7 days, so
-  GitHub does not disable the schedule (best effort: GitHub does not define activity, section 8).
+  `AMPLIFY_WEBHOOK_URL` secret, failing when it is not set; then, once its own snapshot is
+  uploaded and whatever the copy and the build did, keeps the newest 12 uploaded state snapshots
+  as the release lists them, deleting the older ones and any older upload left in a state other
+  than `uploaded` by asset id, and commits `data/last-sync.json` through the contents API when
+  `main` has had no commit for 7 days, so GitHub does not disable the schedule (best effort:
+  GitHub does not define activity, section 8).
 - `report` (no permissions): fails the workflow unless the run was not due, or it published from
   `main` with sync exit 0 and the dashboard's copy replaced; a dry run passes on sync exit 0.
 
@@ -2437,29 +2442,50 @@ release responses the test writes and on databases the migrations built with row
 so the 26 repositories synced are tracking.toml's 29 less the three private ones.
 `tests/test_sync_workflow.py` runs each shell step's `run:` script from `sync.yml` under bash
 `-eo pipefail`, with stand-ins for `gh` (a release whose asset list changes as GitHub's does),
-`uv`, `date`, and `curl`.
+`uv`, `date`, and `curl`, and pins what the shell steps never see: the workflow's triggers, each
+job's permissions, `publish`'s condition and steps, and its housekeeping's conditions, with
+negative cases on edited copies of the file (D39).
+
+Only the workflow's own token, or Phase 2's App without the Members permission, reads what is
+published: a member's token reads `author_association` (and whatever else GitHub shows members)
+as a member, which a world-readable release would turn into a list of private organization
+memberships. The maintainer's database of 2026-11-03 was published on 2026-11-08 and tagged 102
+accounts whose membership is private `MEMBER` (5,688 pull request, 25,434 review, and 6,057
+comment rows; the index rewrites only the pull requests' value, so the rest would stay in every
+later snapshot); its dashboard copy was deleted that day, and step 1 deletes its state. A file
+synced with a member's token is never uploaded.
 
 Rollout, each step after the one before it passed:
-1. Release `db` is created (immutable releases checked off), holding the maintainer's database of
-   2026-11-03 (17 repositories, 14,172 pull requests, run 1 closed with exit 0, at migration head
-   `2d2ba76b177c`) as `state-20261103T121837Z.db.gz`, named after that run's finish (later
-   snapshots are named after their run's start), and `dashboard-v2.db.gz`. The 9 tracked public
-   repositories it lacks (262 pull requests on 2026-11-08) are synced by the first run.
-2. This pull request merges with `SYNC_ENABLED` unset.
-3. Token check: a manual run with `dry_run`, and at the same time a local `--dry-run` of the same
-   repositories from the same snapshot with the maintainer's token; the per-repository planned
-   and in-place counts agree, or Phase 1 moves to a read-only token secret before step 4. A dry
-   run reads only 5.3 steps 1-3, so this compares resolve, the index, and a pull request's
-   `is_draft` and `author_association`, not what hydration and lookups read.
-4. A manual run publishes; open pull requests per repository agree with GitHub's counts; and
-   within minutes a local sync with the maintainer's token, from the same starting snapshot,
-   writes a second file, compared with the run's on the columns the workflow's token may read
-   differently (`author_association` on pull requests, reviews, and comments; review requests
-   and assignees; account profiles). Each difference is explained before step 5, or Phase 1 moves
-   to a read-only token secret (gap 107, section 8). The dashboard reads none of those columns.
-5. The dashboard's pull request (its build reads `dashboard-v2.db.gz`) merges, and the dashboard's
-   "Data as of" moves forward after the run's Amplify build.
-6. `SYNC_ENABLED` is set to `true`, and two scheduled runs publish on time.
+1. The release's `state-20261103T121837Z.db.gz`, the maintainer's database of 2026-11-03 (17
+   repositories, 14,172 pull requests, run 1 closed with exit 0, at migration head
+   `2d2ba76b177c`), is deleted, so release `db` (immutable releases checked off) holds nothing a
+   member's token read.
+2. An empty database is uploaded as the first state snapshot, named for the current UTC time:
+   `alembic upgrade head` on a new file (not named `github_activity.db`), then
+   `scheduled_sync.py snapshot`. This is the one time a run starts from an empty database; every
+   later run starts from the state the run before it published.
+3. This pull request merges with `SYNC_ENABLED` unset, and `AMPLIFY_WEBHOOK_URL` is set.
+4. Token check: a manual run with `dry_run`. Resolve reads every repository without a
+   `FORBIDDEN` error (for example on `hasVulnerabilityAlertsEnabled` or `planFeatures`), and each
+   repository's planned count equals a dry run of an empty file with the maintainer's token, so
+   both tokens' indexes list the same pull requests. A dry run reads only 5.3 steps 1-3, and an
+   empty file has no stored rows to show an in-place `author_association` update, so hydration
+   and the token's view are checked in step 5.
+5. One manual run, and its published state is checked before any other run starts: a sample of
+   pull requests', reviews', and comments' `author_association` matches GitHub's anonymous REST
+   answer, and no account outside the organization's public members carries `MEMBER`. If either
+   fails, that state is deleted and Phase 1 publishes nothing more until the token is changed
+   (gap 107).
+6. Runs, manual or scheduled (`SYNC_ENABLED` `true`, `SYNC_INTERVAL_HOURS` 1), until one
+   publishes the dashboard's copy. The 2026-11-03 build took 2,522 GraphQL points in all, and the
+   workflow's token has 1,000 an hour, about 330 of each run's going to the index, so 5 to 7
+   runs. The earlier ones are time-limited, hold the copy, and are red by design; an item failure
+   that the next run does not clear (a `FORBIDDEN` hydration would be one) stops the rollout here.
+7. The published copy is checked as in step 5, and open pull requests per repository agree with
+   GitHub's counts.
+8. The dashboard's pull request (its build reads `dashboard-v2.db.gz`) merges, and its "Data as
+   of" moves forward after the run's Amplify build.
+9. `SYNC_INTERVAL_HOURS` returns to 2 (or is unset), and two scheduled runs publish on time.
 
 Known limits, each stated where a reader sees it: no `verify` and no `verify --db-only` on the
 starting file (D25), until Step 6's re-plan adds them (5.6); edits that leave `updatedAt`
@@ -2472,14 +2498,21 @@ identities for about a day at the default interval, not D38's 7 days; and a sche
 runs nothing, so nothing here turns red. The dashboard warns when its data's as-of time is more
 than 8 hours old, and its `/api/health` reports that for a monitor outside it
 (`prebid/repo-activity-dashboard#28`); 5.6's 13-hour rule assumes D11's 6 hours and a manifest
-the interim sync does not write.
+the interim sync does not write. A change that re-reads every pull request (a new
+`hydration_version`, or a migration that marks rows unread, gap 110) costs about what the rebuild
+does (the 2026-11-03 build took 2,522 points) and holds the dashboard's copy for several runs. Every repository the sync covers
+can hold the copy, the 9 the dashboard does not show included; `docs/development.md` says what
+to do when it is held. An `accepted_failures` entry naming a skipped private repository makes the
+public copy of `tracking.toml` fail to load, which stops every run until Phase 2.
 
 Phase 2: the private repositories. A GitHub App with read access to Contents, Pull requests,
-Issues, and Metadata, installed on every `prebid` repository, its app ID and private key stored
-as secrets; the sync job mints its token with `actions/create-github-app-token` (valid for an
-hour, longer than `--max-minutes 50`), the skip list is removed and the sync runs on
-`tracking.toml` itself, and before the first App run publishes, its reads are compared with the maintainer
-token's as in steps 3 and 4.
+Issues, and Metadata, and no Members permission, so the published `author_association` stays the
+public view, installed on every `prebid` repository, its app ID and private key stored as
+secrets; the sync job mints its token with `actions/create-github-app-token` right before the
+Sync step (valid for an hour, longer than `--max-minutes 50` from then), the skip list is removed
+and the sync runs on `tracking.toml` itself, and before the first App run publishes, its reads
+are compared with the workflow token's and checked as in steps 4, 5, and 7 (not against a
+member's token, whose `author_association` differs by design).
 
 #### Step 6a to 6c
 
@@ -2551,7 +2584,9 @@ files over every table the sync writes from GitHub (`repositories`, `repo_labels
 from Step 4 the issue and activity tables), every column and child row except those stamped from
 `Date` headers, the run ids, and row ids, each foreign key compared as the natural key of the row
 it names, as `tests/sync/expected_state.py` does, and lists as a difference any value the token read that the App
-read as null. Any difference or unmeasured case blocks App runs that publish to `db`, and 6c, until
+read as null. `author_association` on pull requests, reviews, and comments differs by design where
+the token's owner sees a private membership; it is compared with GitHub's anonymous answer
+instead, since the published value is the public view (D9, D41). Any difference or unmeasured case blocks App runs that publish to `db`, and 6c, until
 it is explained or the permission is granted (gap 107). Once the comparison shows no unexplained
 difference, it runs one normal manual run and one bootstrap run with `release: db`. 6c enables the schedule and stops
 tracking `github_activity.db`: it removes the file from the index, the `!/github_activity.db`

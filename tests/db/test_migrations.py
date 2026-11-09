@@ -637,6 +637,81 @@ def table_definitions(database: Path) -> dict[str, str]:
     }
 
 
+class TestPublishedSnapshotsUpgrade:
+    """D41: release ``db`` holds state snapshots from the interim sync's first run on, at
+    ``LAST_RUN_ID``, and each run upgrades the newest in place, so every later migration upgrades
+    a file that holds rows and keeps them (5.1, gap 110; docs/database.md, "Writing a
+    migration"). The rows are frozen SQL at that revision, one in every table, so a later model
+    change cannot break the seeding this test exists to check."""
+
+    ROWS = Path(__file__).parent / "rows_at_2d2ba76b177c.sql"
+
+    @staticmethod
+    def _counts(database: Path, tables: list[str] | None = None) -> dict[str, int]:
+        """Each table's row count; by default every table but alembic's own."""
+        if tables is None:
+            tables = sorted(
+                str(name)
+                for (name,) in query(
+                    database,
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name <> 'alembic_version'",
+                )
+            )
+        return {
+            table: int(str(query(database, f'SELECT count(*) FROM "{table}"')[0][0]))
+            for table in tables
+        }
+
+    def _published(self, database: Path) -> dict[str, int]:
+        """A file at the revision snapshots were first published at, with one row in every
+        table."""
+        upgrade(database, LAST_RUN_ID)
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.executescript(self.ROWS.read_text())
+        assert query(database, "PRAGMA foreign_key_check") == []
+        return self._counts(database)
+
+    def test_a_populated_file_at_the_published_revision_upgrades_to_head(
+        self, tmp_path: Path
+    ) -> None:
+        database = tmp_path / "published.db"
+        before = self._published(database)
+        # Every table of the published revision holds exactly one row.
+        assert (len(before), set(before.values())) == (21, {1})
+        upgrade(database)
+        assert revision_of(database) == HEAD_REVISION
+        # A later migration may add tables; every table the published file held keeps its row.
+        assert self._counts(database, list(before)) == before
+
+    @pytest.mark.parametrize("table", ["sync_failures", "pr_files", "repo_sync_state"])
+    def test_a_revision_that_refuses_a_populated_table_stops_the_upgrade(
+        self, tmp_path: Path, table: str
+    ) -> None:
+        """The other side: a test-only revision after head that refuses a table holding rows (as
+        2d2ba76b177c refused ``sync_failures``) fails the upgrade of a published file, which keeps
+        its revision and rows, and upgrades an empty one."""
+        versions = tmp_path / "versions"
+        write_revision(
+            versions,
+            TEST_REVISION,
+            HEAD_REVISION,
+            f"""
+            if op.get_bind().execute(sa.text("SELECT count(*) FROM {table}")).scalar():
+                raise RuntimeError("refuses a file whose {table} holds rows")
+            """,
+        )
+        published = tmp_path / "published.db"
+        before = self._published(published)
+        with pytest.raises(RuntimeError, match=rf"^refuses a file whose {table} holds rows$"):
+            upgrade(published, test_versions=versions)
+        assert self._counts(published) == before
+        assert revision_of(published) == LAST_RUN_ID
+        empty = tmp_path / "empty.db"
+        upgrade(empty, test_versions=versions)
+        assert revision_of(empty) == TEST_REVISION
+
+
 class TestOneTransaction:
     @pytest.mark.parametrize(
         "raised",

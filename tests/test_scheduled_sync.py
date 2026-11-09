@@ -213,7 +213,10 @@ def _release(tmp_path: Path, *assets: dict[str, object]) -> Path:
 STATES = [f"state-2026110{day}T101700Z.db.gz" for day in (1, 2, 3, 4)]
 
 
-def test_assets_names_the_newest_state_and_what_to_prune_to_keep_n(tmp_path: Path) -> None:
+def test_assets_names_the_newest_uploaded_state(tmp_path: Path) -> None:
+    """The newest of the four uploaded states; an unfinished newer upload and other assets are
+    passed over. What to delete is the publish job's to read from the release, not this
+    output's."""
     release = _release(
         tmp_path,
         _asset(STATES[2]),
@@ -224,23 +227,19 @@ def test_assets_names_the_newest_state_and_what_to_prune_to_keep_n(tmp_path: Pat
         _asset(STATES[1]),
         _asset("notes.txt"),
     )
-    result = _script("assets", release, "--keep", "3")
+    result = _script("assets", release)
     assert (result.returncode, result.stderr) == (0, "")
     assert result.stdout.splitlines() == [
         f"latest_state={STATES[3]}",
         "latest_state_at=2026-11-04T10:17:00Z",
-        f"prune=state-20261105T101700Z.db.gz {STATES[0]} {STATES[1]}",
     ]
 
 
-def test_assets_prunes_nothing_while_fewer_than_keep_are_stored(tmp_path: Path) -> None:
-    result = _script("assets", _release(tmp_path, _asset(STATES[0]), _asset(STATES[1])))
-    assert (result.returncode, result.stderr) == (0, "")
-    assert result.stdout.splitlines() == [
-        f"latest_state={STATES[1]}",
-        "latest_state_at=2026-11-02T10:17:00Z",
-        "prune=",
-    ]
+def test_assets_refuses_a_state_name_that_is_not_a_utc_time(tmp_path: Path) -> None:
+    """The pattern's digits alone admit month 13; the name is refused, not a traceback."""
+    impossible = "state-20261399T999999Z.db.gz"
+    result = _script("assets", _release(tmp_path, _asset(STATES[0]), _asset(impossible)))
+    _refused(result, f"{impossible}: the state snapshot's name is not a UTC time")
 
 
 @pytest.mark.parametrize(
@@ -270,13 +269,6 @@ def test_assets_refuses_a_response_that_is_not_json(tmp_path: Path) -> None:
     with pytest.raises(json.JSONDecodeError) as raised:
         json.loads("<html>")
     _refused(_script("assets", path), f"cannot read the release response: {raised.value}")
-
-
-def test_assets_refuses_a_keep_below_1(tmp_path: Path) -> None:
-    _refused(
-        _script("assets", _release(tmp_path, _asset(STATES[0])), "--keep", "0"),
-        "--keep must be 1 or more",
-    )
 
 
 # due --------------------------------------------------------------------------------------------

@@ -105,7 +105,9 @@ model in source, and `scripts/check_junit.py --same-as` compares two runs of the
   `state-<UTC time>.db.gz` on release `db`, and
   replaces `dashboard-v2.db.gz` and starts the dashboard's Amplify build when every repository
   succeeded; `scripts/scheduled_sync.py` holds its file-reading steps. No migration may refuse a
-  file that holds rows (5.1, gap 110): published snapshots hold them
+  file that holds rows (5.1, gap 110): published snapshots hold them. Only the workflow's own
+  token reads what is published; never upload a file a member's token synced (it would publish
+  private organization memberships through `author_association`)
 
 **Not implemented yet:** D37 in the sync (Step 3b-2a-3, D38), the REST sampler (Step 3b-2b-1),
 `verify` (Step 3b-2b-2), and the private repositories in the scheduled sync (D41 Phase 2). The

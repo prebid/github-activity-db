@@ -261,10 +261,16 @@ ruff and mypy run through `uv run --no-sync`, so hooks never change the environm
 scheduled sync"). It keeps release `db` current for the dashboard:
 
 - `state-<UTC time the run started>.db.gz`: the database after each run that closed with exit 0 or 2, the newest
-  12 kept. Each run starts from the newest; a release without one fails the run.
+  12 kept. Each run starts from the newest; a release without one fails the run. The publish job
+  decides what to delete from the release itself, never from the sync job's output.
 - `dashboard-v2.db.gz`: the dashboard's copy, replaced only when every synced repository succeeded
   (`complete`, with no item failure outside `accepted_failures`), no tracked repository was left
   unsynced, and the schema version is 2. The dashboard's Amplify build downloads it.
+
+From D41's rebuild on (the redesign plan's Step 6, "Interim scheduled sync", rollout steps 1-2),
+everything on the release is read with the workflow's own token, so `author_association` is the
+public view. Never upload a file synced with your own token: a member's token reads private
+organization memberships as `MEMBER`, and a world-readable asset would publish them.
 
 Settings (repository Settings, Secrets and variables, Actions):
 
@@ -296,6 +302,40 @@ To roll back:
 
 The `report` job is red when a run that was due exited 2, held the dashboard's copy, or
 published nothing; the `check` step lists why a copy was held.
+
+When the dashboard's copy is held, the `check` step's `dashboard copy held:` lines name each
+repository and its outcome. Every repository the sync covers can hold it, the 9 the dashboard
+does not show included, and the dashboard warns once its data is 8 hours old.
+
+- A failed item (`complete, with failed items`) is retried by the next run. If it fails the same
+  way every run, add a `[sync].accepted_failures` entry for it to `tracking.toml` and merge it to
+  `main`. Do not add one that names a skipped private repository: the public copy of
+  `tracking.toml` then fails to load, and every run stops until the entry is removed.
+- A time-limited run (`time_limited`, or `incomplete_index` at the deadline) holds the copy until
+  a later run finishes the catch-up; nothing needs doing.
+- `failed` or `never synced` for one repository, or `stored and tracked, not synced by this run`,
+  needs the run's log: a renamed repository, for example, holds the copy until `tracking.toml`
+  names it.
+
+Rebuilding from an empty database (done once, in D41's rollout, and again only if every state
+snapshot must be replaced):
+
+1. Unset `SYNC_ENABLED` and wait for any running run to finish.
+2. Delete every `state-*` asset and the dashboard's copy. Until a run publishes a new copy, every
+   dashboard build fails to download it; set the dashboard's Amplify variable
+   `DASHBOARD_SKIP_ACTIVITY_DOWNLOAD=true` if it must deploy meanwhile (it then ships its
+   committed data).
+3. Upload an empty database as the first state snapshot, named for the current UTC time (below).
+4. Run by hand, or set `SYNC_ENABLED=true` with `SYNC_INTERVAL_HOURS=1`, until a run publishes the
+   copy (about 5 to 7 runs at the workflow token's budget). Check the first published state's
+   `author_association` before the second run.
+5. Set `SYNC_ENABLED=true` (if it is not), `SYNC_INTERVAL_HOURS` back to 2, and remove
+   `DASHBOARD_SKIP_ACTIVITY_DOWNLOAD` if step 2 set it: a stopped schedule turns nothing red.
+
+```bash
+mkdir -p rebuild/out && DATABASE_URL=sqlite+aiosqlite:///./rebuild/activity.db uv run alembic upgrade head
+uv run python scripts/scheduled_sync.py snapshot rebuild/activity.db "rebuild/out/state-$(date -u +%Y%m%dT%H%M%SZ).db.gz"
+```
 
 To run a step of the workflow locally:
 

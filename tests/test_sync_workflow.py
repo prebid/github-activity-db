@@ -19,7 +19,9 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -43,7 +45,10 @@ if [ "$1" = api ] && [ "$2" = "$release_path" ]; then
 fi
 if [ "$1" = release ] && [ "$2" = upload ]; then
   name=$(basename "$4")
-  if jq -e --arg n "$name" '.assets[] | select(.name == $n)' "$FAKE_RELEASE" > /dev/null; then
+  if [[ " $* " == *" --clobber "* ]]; then
+    # gh deletes the asset of that name first, whatever its state.
+    mutate --arg n "$name" '.assets |= map(select(.name != $n))'
+  elif jq -e --arg n "$name" '.assets[] | select(.name == $n)' "$FAKE_RELEASE" > /dev/null; then
     echo "HTTP 422: an asset named $name already exists" >&2; exit 1
   fi
   if [ -z "$FAKE_UPLOAD_UNLISTED" ]; then
@@ -162,15 +167,25 @@ class Runner:
         self.temp.mkdir()
         self.assets([])
 
-    def assets(self, assets: list[tuple[str, int]]) -> None:
+    def assets(self, assets: list[tuple[str, int]], states: dict[str, str] | None = None) -> None:
+        """The release's assets as (name, id); ``states`` names those not ``uploaded``, as an
+        upload that failed part way leaves them."""
         release = {
             "tag_name": "db",
-            "assets": [{"name": n, "id": i, "state": "uploaded"} for n, i in assets],
+            "assets": [
+                {"name": n, "id": i, "state": (states or {}).get(n, "uploaded")} for n, i in assets
+            ],
         }
         self.release.write_text(json.dumps(release))
 
     def names(self) -> list[str]:
         return sorted(asset["name"] for asset in json.loads(self.release.read_text())["assets"])
+
+    def states(self) -> list[tuple[str, str]]:
+        return sorted(
+            (asset["name"], asset["state"])
+            for asset in json.loads(self.release.read_text())["assets"]
+        )
 
     def calls(self) -> list[str]:
         return self.log.read_text().splitlines() if self.log.exists() else []
@@ -377,16 +392,24 @@ def test_the_snapshot_refuses_a_run_start_that_is_not_a_utc_time(runner: Runner)
 
 # The publish job ------------------------------------------------------------------------------
 
-STATE = "state-20261108T141712Z.db.gz"
+# This run's snapshot, named after its start, before the publish job's clock (NOW).
+STATE = "state-20261108T131712Z.db.gz"
 OLDER, NEWER = "state-20261103T121837Z.db.gz", "state-20261109T000000Z.db.gz"
 COPY = "dashboard-v2.db.gz"
+# Thirteen earlier snapshots, oldest first: with STATE, one more than KEEP_STATES (12) plus one.
+PAST = [f"state-202610{day}T101700Z.db.gz" for day in range(17, 30)]
 
 
 def _publish(runner: Runner, step: str, **env: str) -> subprocess.CompletedProcess[str]:
     out = runner.root / "out"
     out.mkdir(exist_ok=True)
     (out / STATE).write_bytes(b"snapshot")
-    return runner.run(step, **{"GH_TOKEN": "token", "STATE": STATE, "PRUNE": "", **env})
+    return runner.run(step, **{"GH_TOKEN": "token", "STATE": STATE, **env})
+
+
+def _deleted(runner: Runner) -> list[str]:
+    """The asset ids the step deleted, in order."""
+    return [call.rsplit("/", 1)[1] for call in runner.calls() if "-X DELETE" in call]
 
 
 @pytest.mark.parametrize(
@@ -441,10 +464,61 @@ def test_uploading_the_state_snapshot(
     assert result.returncode == 0, result.stderr
     uploads = [call for call in runner.calls() if call.startswith("gh release upload")]
     assert uploads == (
-        [f"gh release upload db out/{STATE} --repo {REPOSITORY}"] if uploaded else []
+        [f"gh release upload db out/{STATE} --repo {REPOSITORY} --clobber"] if uploaded else []
     )
     assert STATE in runner.names()
     assert (message in result.stdout.splitlines()) if message else True
+
+
+def test_uploading_replaces_an_upload_of_this_state_that_failed_part_way(runner: Runner) -> None:
+    """A re-run after an upload that failed part way: the listed but unfinished asset is
+    replaced, not refused as already existing."""
+    runner.assets([(OLDER, 11), (STATE, 12)], states={STATE: "starter"})
+    result = _publish(runner, "Upload the state snapshot")
+    assert result.returncode == 0, result.stderr
+    assert [call for call in runner.calls() if call.startswith("gh release upload")] == [
+        f"gh release upload db out/{STATE} --repo {REPOSITORY} --clobber"
+    ]
+    assert runner.states() == [(OLDER, "uploaded"), (STATE, "uploaded")]
+
+
+@pytest.mark.parametrize(
+    ("state", "error"),
+    [
+        pytest.param(
+            "state-20261108T141701Z.db.gz",
+            "::error::state-20261108T141701Z.db.gz is named after now; nothing was published",
+            id="a second after the publish job's clock",
+        ),
+        pytest.param(
+            "state-20261399T999999Z.db.gz",
+            "::error::'state-20261399T999999Z.db.gz' does not name a UTC time; "
+            "nothing was published",
+            id="not a time",
+        ),
+    ],
+)
+def test_uploading_refuses_a_state_not_named_for_a_time_up_to_now(
+    runner: Runner, state: str, error: str
+) -> None:
+    """A later name would make every later run's due check refuse; the publish job checks the
+    name the sync job sends against its own clock."""
+    runner.assets([(OLDER, 11)])
+    result = _publish(runner, "Upload the state snapshot", STATE=state)
+    assert result.returncode == 1
+    assert _errors(result) == [error]
+    assert [call for call in runner.calls() if call.startswith("gh ")] == []
+    assert runner.names() == [OLDER]
+
+
+def test_uploading_accepts_a_state_named_for_exactly_now(runner: Runner) -> None:
+    state = "state-20261108T141700Z.db.gz"
+    runner.assets([(OLDER, 11)])
+    (runner.root / "out").mkdir()
+    (runner.root / "out" / state).write_bytes(b"snapshot")
+    result = runner.run("Upload the state snapshot", GH_TOKEN="token", STATE=state)
+    assert result.returncode == 0, result.stderr
+    assert runner.names() == [OLDER, state]
 
 
 def test_uploading_refuses_a_state_older_than_the_newest(runner: Runner) -> None:
@@ -484,22 +558,68 @@ def test_replacing_keeps_the_old_copy_when_the_new_one_is_not_listed(runner: Run
     assert runner.names() == [COPY, OLDER]
 
 
-def test_pruning_deletes_only_the_listed_snapshots_still_on_the_release(runner: Runner) -> None:
-    gone = "state-20261101T000000Z.db.gz"
-    runner.assets([(OLDER, 11), (STATE, 12)])
-    result = _publish(runner, "Prune old state snapshots", PRUNE=f"{gone} {OLDER}")
+@pytest.mark.parametrize(
+    "env",
+    [
+        pytest.param({}, id="read from the release"),
+        # The sync job runs the project's code and PyPI packages; a list it sends is not read.
+        pytest.param({"PRUNE": " ".join([*PAST, STATE])}, id="a forged list from the sync job"),
+    ],
+)
+def test_pruning_keeps_the_newest_keep_states_snapshots(
+    runner: Runner, env: dict[str, str]
+) -> None:
+    runner.assets([*((name, 11 + i) for i, name in enumerate(PAST)), (COPY, 30), (STATE, 31)])
+    result = _publish(runner, "Prune old state snapshots", **env)
     assert result.returncode == 0, result.stderr
-    assert runner.names() == [STATE]
-    deletes = [call for call in runner.calls() if "delete-asset" in call]
-    assert deletes == [f"gh release delete-asset db {OLDER} --repo {REPOSITORY} --yes"]
+    assert _workflow_env()["KEEP_STATES"] == "12"
+    # The 14 snapshots less the newest 12 (STATE and PAST[2:]): the two oldest, by id.
+    assert _deleted(runner) == ["12", "11"]
+    assert result.stdout.splitlines() == [f"deleted {PAST[1]}", f"deleted {PAST[0]}"]
+    assert runner.names() == sorted([COPY, STATE, *PAST[2:]])
 
 
-def test_pruning_refuses_a_name_that_is_not_a_state_snapshot(runner: Runner) -> None:
-    runner.assets([(OLDER, 11), (COPY, 12)])
-    result = _publish(runner, "Prune old state snapshots", PRUNE=COPY)
+def test_pruning_removes_only_unfinished_uploads_older_than_this_runs_snapshot(
+    runner: Runner,
+) -> None:
+    unfinished = "state-20261101T000000Z.db.gz"
+    runner.assets(
+        [(OLDER, 11), (unfinished, 12), (NEWER, 13), (STATE, 14)],
+        states={unfinished: "starter", NEWER: "starter"},
+    )
+    result = _publish(runner, "Prune old state snapshots")
+    assert result.returncode == 0, result.stderr
+    assert _deleted(runner) == ["12"]
+    assert runner.names() == [OLDER, STATE, NEWER]
+
+
+@pytest.mark.parametrize(
+    "states", [pytest.param(None, id="not listed"), pytest.param("starter", id="unfinished")]
+)
+def test_pruning_deletes_nothing_until_this_runs_snapshot_is_uploaded(
+    runner: Runner, states: str | None
+) -> None:
+    assets = [(name, 11 + i) for i, name in enumerate(PAST)]
+    runner.assets([*assets, (STATE, 40)] if states else assets, {STATE: states} if states else None)
+    before = runner.names()
+    result = _publish(runner, "Prune old state snapshots")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        f"::warning::{STATE} is not listed as uploaded yet; nothing was pruned"
+    ]
+    assert (_deleted(runner), runner.names()) == ([], before)
+    assert len(before) == 13 + (1 if states else 0)
+
+
+@pytest.mark.parametrize("keep", ["0", "x", "", "-1", "1.5"])
+def test_pruning_refuses_a_keep_states_that_is_not_a_whole_number_from_1(
+    runner: Runner, keep: str
+) -> None:
+    runner.assets([(OLDER, 11), (STATE, 12)])
+    result = _publish(runner, "Prune old state snapshots", KEEP_STATES=keep)
     assert result.returncode == 1
-    assert _errors(result) == [f"::error::'{COPY}' is not a state snapshot name"]
-    assert runner.names() == [COPY, OLDER]
+    assert _errors(result) == [f"::error::KEEP_STATES must be a whole number from 1, not '{keep}'"]
+    assert (runner.calls(), runner.names()) == ([], [OLDER, STATE])
 
 
 def _puts(runner: Runner) -> list[list[str]]:
@@ -561,8 +681,8 @@ def test_the_amplify_build_is_started_through_its_webhook(runner: Runner) -> Non
     result = _publish(runner, "Start the Amplify build", WEBHOOK=hook)
     assert result.returncode == 0, result.stderr
     assert [call for call in runner.calls() if call.startswith("curl")] == [
-        "curl -fsS --retry 3 --retry-all-errors -X POST -H Content-Type: application/json "
-        f"-d {{}} {hook}"
+        "curl -fsS --max-time 30 --retry 3 --retry-all-errors -X POST "
+        f"-H Content-Type: application/json -d {{}} {hook}"
     ]
 
 
@@ -688,3 +808,206 @@ def test_every_shell_step_the_tests_run_is_in_the_workflow() -> None:
         "Every step that was due ran, and the dashboard copy was replaced",
     ]
     assert [bool(re.search(r"\S", step_script(name))) for name in names] == [True] * len(names)
+
+
+# The permission split -------------------------------------------------------------------------
+#
+# The shell steps above never see the jobs' permissions, triggers, or `if:` conditions, which are
+# what keep the write token away from the project's code and publishing on main. The contract
+# below reads them from the workflow file; the negative cases feed it edited copies.
+
+
+def _tokens(text: str) -> list[tuple[int, str, str | None]]:
+    """The workflow's lines as (indent, content, block): comments and blank lines dropped, a
+    ``key: |`` line carrying its block's text, and ``- key: value`` read as a ``-`` at the dash's
+    indent followed by ``key: value`` two columns deeper."""
+    lines = text.splitlines()
+    tokens: list[tuple[int, str, str | None]] = []
+    i = 0
+    while i < len(lines):
+        line, stripped = lines[i], lines[i].strip()
+        i += 1
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if stripped.startswith("- "):
+            tokens.append((indent, "-", None))
+            indent, stripped = indent + 2, stripped[2:].strip()
+        block = None
+        if stripped.endswith(": |"):
+            body = []
+            while i < len(lines) and (
+                not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > indent
+            ):
+                body.append(lines[i])
+                i += 1
+            block, stripped = textwrap.dedent("\n".join(body)), stripped.removesuffix(" |")
+        tokens.append((indent, stripped, block))
+    return tokens
+
+
+def _node(tokens: list[tuple[int, str, str | None]], pos: int, indent: int) -> tuple[Any, int]:
+    """The block mapping or list at ``indent`` from ``tokens[pos]``: the YAML this workflow
+    writes. Anything else (a flow mapping, an anchor, a list at its key's indent) reads as a
+    different value, so the contract fails closed."""
+    if tokens[pos][1] == "-":
+        items: list[Any] = []
+        while pos < len(tokens) and tokens[pos][:2] == (indent, "-"):
+            item, pos = _node(tokens, pos + 1, indent + 2)
+            items.append(item)
+        return items, pos
+    mapping: dict[str, Any] = {}
+    while pos < len(tokens) and tokens[pos][0] == indent and tokens[pos][1] != "-":
+        _, content, block = tokens[pos]
+        key, colon, rest = content.partition(":")
+        assert colon and key not in mapping, f"cannot read {content!r}"
+        pos += 1
+        if block is not None:
+            mapping[key] = block
+        elif rest.strip():
+            value = rest.strip()
+            quoted = value.startswith('"') and value.endswith('"')
+            mapping[key] = value[1:-1] if quoted else re.sub(r"\s+#.*$", "", value)
+        elif pos < len(tokens) and tokens[pos][0] > indent:
+            mapping[key], pos = _node(tokens, pos, tokens[pos][0])
+        else:
+            mapping[key] = None
+    return mapping, pos
+
+
+def _contract(text: str) -> dict[str, object]:
+    """What keeps the write token away from the project's code, read from a workflow file."""
+    tokens = _tokens(text)
+    tree, end = _node(tokens, 0, 0)
+    assert end == len(tokens), f"unread from {tokens[end]!r}"
+    jobs = tree["jobs"]
+    steps = jobs["publish"]["steps"]
+    named = {step.get("name"): step for step in steps}
+    runs = "\n".join(str(step.get("run", "")) for step in steps)
+    return {
+        "triggers": sorted(tree["on"]),
+        "permissions": {
+            "workflow": tree["permissions"],
+            **{job: spec.get("permissions") for job, spec in jobs.items()},
+        },
+        "publish if": jobs["publish"].get("if"),
+        "publish uses": [str(step["uses"]).split("@")[0] for step in steps if "uses" in step],
+        "publish runs uv, python, or pip": bool(
+            re.search(r"(^|[\s;&|(])(uv|uvx|python3?|pip3?)(\s|$)", runs, re.MULTILINE)
+        ),
+        **{
+            key: {"id": named[name].get("id"), "if": named[name].get("if")}
+            for key, name in (
+                ("upload", "Upload the state snapshot"),
+                ("prune", "Prune old state snapshots"),
+                ("keep-alive", "Keep the schedule enabled"),
+            )
+        },
+    }
+
+
+HOUSEKEEPING = "${{ !cancelled() && steps.upload.outcome == 'success' }}"
+PERMISSIONS = {
+    "workflow": "{}",
+    "sync": {"contents": "read"},
+    "publish": {"contents": "write"},
+    "report": "{}",
+}
+CONTRACT = {
+    "triggers": ["schedule", "workflow_dispatch"],
+    "permissions": PERMISSIONS,
+    "publish if": "needs.sync.outputs.saved == 'true' && github.ref == 'refs/heads/main'",
+    "publish uses": ["actions/download-artifact"],
+    "publish runs uv, python, or pip": False,
+    "upload": {"id": "upload", "if": None},
+    "prune": {"id": None, "if": HOUSEKEEPING},
+    "keep-alive": {"id": None, "if": HOUSEKEEPING},
+}
+
+
+def test_the_workflow_keeps_its_permission_split() -> None:
+    """Only publish can write; it runs from main on the two triggers, executes no project code,
+    and its housekeeping waits for its own upload."""
+    found = _contract(WORKFLOW.read_text())
+    assert found == CONTRACT
+    assert (len(found), len(PERMISSIONS)) == (8, 4)
+
+
+def _replace(old: str, new: str) -> Callable[[str], str]:
+    def edit(text: str) -> str:
+        assert text.count(old) == 1, f"{old!r} is in the workflow {text.count(old)} times"
+        return text.replace(old, new)
+
+    return edit
+
+
+def _append(extra: str) -> Callable[[str], str]:
+    return lambda text: text + extra
+
+
+@pytest.mark.parametrize(
+    ("edit", "changed"),
+    [
+        pytest.param(
+            _replace("      contents: read\n", "      contents: write\n"),
+            {"permissions": {**PERMISSIONS, "sync": {"contents": "write"}}},
+            id="the sync job can write",
+        ),
+        pytest.param(
+            _append(
+                "  mirror:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: write\n"
+                "    steps:\n      - run: echo mirrored\n"
+            ),
+            {"permissions": {**PERMISSIONS, "mirror": {"contents": "write"}}},
+            id="another job can write",
+        ),
+        pytest.param(
+            _replace(" && github.ref == 'refs/heads/main'", ""),
+            {"publish if": "needs.sync.outputs.saved == 'true'"},
+            id="publish runs from any branch",
+        ),
+        pytest.param(
+            _replace("  workflow_dispatch:\n", "  pull_request_target:\n  workflow_dispatch:\n"),
+            {"triggers": ["pull_request_target", "schedule", "workflow_dispatch"]},
+            id="a trigger whose ref is main for any pull request",
+        ),
+        pytest.param(
+            _replace(
+                "      - uses: actions/download-artifact@",
+                "      - uses: actions/checkout@v4\n      - uses: actions/download-artifact@",
+            ),
+            {"publish uses": ["actions/checkout", "actions/download-artifact"]},
+            id="publish checks out the project",
+        ),
+        pytest.param(
+            _replace(
+                "      - name: Finish an interrupted dashboard replacement\n",
+                "      - run: uv run --no-sync python scripts/scheduled_sync.py assets r.json\n"
+                "      - name: Finish an interrupted dashboard replacement\n",
+            ),
+            {"publish runs uv, python, or pip": True},
+            id="publish runs the project's code",
+        ),
+        pytest.param(
+            _replace("        id: upload\n", ""),
+            {"upload": {"id": None, "if": None}},
+            id="the upload step loses the id housekeeping waits for",
+        ),
+        pytest.param(
+            _replace(
+                f"        if: {HOUSEKEEPING}\n        # Read from the release",
+                "        if: ${{ always() }}\n        # Read from the release",
+            ),
+            {"prune": {"id": None, "if": "${{ always() }}"}},
+            id="pruning runs after a failed upload",
+        ),
+    ],
+)
+def test_the_contract_reads_each_change_to_the_split(
+    tmp_path: Path, edit: Callable[[str], str], changed: dict[str, object]
+) -> None:
+    """D39: an edited copy of the workflow in the test's directory, read by the same contract."""
+    copy = tmp_path / "sync.yml"
+    copy.write_text(edit(WORKFLOW.read_text()))
+    found = _contract(copy.read_text())
+    assert {key: value for key, value in found.items() if value != CONTRACT[key]} == changed
