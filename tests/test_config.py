@@ -30,11 +30,11 @@ class TestSettings:
         assert settings.log_level == "INFO"
 
     def test_settings_tracked_repos(self):
-        """Test tracked_repos property returns 29 Prebid repos."""
+        """Test tracked_repos property returns 31 Prebid repos."""
         settings = Settings(_env_file=None)
         repos = settings.tracked_repos
 
-        assert len(repos) == 29
+        assert len(repos) == 31
         assert len(set(repos)) == len(repos)
         assert "prebid/prebid-server" in repos
         assert "prebid/prebid-server-java" in repos
@@ -65,6 +65,8 @@ class TestSettings:
         assert "prebid/currency-file-generator" in repos
         assert "prebid/prebidjs-releaser" in repos
         assert "prebid/automation-testing" in repos
+        assert "prebid/pbs-review-tooling" in repos
+        assert "prebid/pbs-review-records" in repos
 
     def test_settings_from_env(self, monkeypatch):
         """Test environment variables override defaults."""

@@ -1,0 +1,374 @@
+# The scheduled sync (redesign plan D41). Every SYNC_INTERVAL_HOURS (repository variable, default
+# 2) it syncs the tracked public repositories into the newest state snapshot on release `db` and
+# saves the closed run as a new state snapshot, the newest KEEP_STATES kept. When every synced
+# repository succeeded, no other tracked repository is stored, and the file's schema version is
+# the dashboard's, it also replaces the dashboard's copy, `dashboard-v<version>.db.gz`, and starts
+# an Amplify build.
+# Scheduled runs do nothing until the repository variable SYNC_ENABLED is `true`; a manual run
+# always syncs, and publishes only from main.
+name: sync
+
+on:
+  schedule:
+    # Hourly at :17, since the start of the hour is GitHub's documented high-load time; the
+    # first steps decide whether SYNC_INTERVAL_HOURS have passed since the newest snapshot.
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Resolve, index, and plan only; save and publish nothing
+        type: boolean
+        default: false
+      allow_deletions:
+        description: One OWNER/NAME=N for ghactivity sync --allow-deletions (it takes one)
+        type: string
+        default: ""
+      prune_untracked:
+        description: Delete the stored repositories already marked untracked (ghactivity sync --prune-untracked)
+        type: boolean
+        default: false
+
+permissions: {}
+
+# Named, bash runs with -eo pipefail, so a refusal piped into tee still fails its step (unnamed,
+# GitHub runs bash -e without pipefail).
+defaults:
+  run:
+    shell: bash
+
+# One run at a time, workflow-wide: a run downloads the newest snapshot only after the previous
+# run published its own. A new run replaces a pending one and never cancels a running one.
+concurrency:
+  group: db-sync
+  cancel-in-progress: false
+
+env:
+  RELEASE: db
+  KEEP_STATES: "12"
+  # The schema version the dashboard reads (db/schema.py SCHEMA_VERSION); its copy is named after it.
+  DASHBOARD_VERSION: "2"
+  # D41 Phase 1: the workflow's own token reads public repositories only, so the sync runs on a
+  # copy of tracking.toml without the five private ones (D42).
+  SKIP: prebid/prebid-agent-skills prebid/repo-activity-dashboard prebid/prebidjs-releaser prebid/automation-testing prebid/pbs-review-tooling
+  # alembic/env.py refuses any file named github_activity.db (D26).
+  DATABASE_URL: sqlite+aiosqlite:///./work/activity.db
+
+jobs:
+  sync:
+    name: sync and save
+    runs-on: ubuntu-24.04
+    # --max-minutes 50, plus setup, the download, the migration, and the snapshot.
+    timeout-minutes: 80
+    permissions:
+      contents: read
+    outputs:
+      due: ${{ steps.due.outputs.due }}
+      sync_exit: ${{ steps.sync.outputs.sync_exit }}
+      publish_dashboard: ${{ steps.check.outputs.publish_dashboard }}
+      saved: ${{ steps.save.outputs.saved }}
+      state: ${{ steps.save.outputs.state }}
+    steps:
+      # The snapshot is named after the run's start, so the next run is due an interval after this
+      # one started, however long it took.
+      - name: Run start
+        id: start
+        run: echo "at=$(date -u +%Y%m%dT%H%M%SZ)" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: "0.13.6"
+          python-version: "3.13"
+      - name: Install the project from uv.lock
+        run: uv sync --frozen
+      - name: Newest state snapshot
+        id: release
+        if: github.event_name == 'workflow_dispatch' || vars.SYNC_ENABLED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # A release without a state snapshot fails here: no run creates its own empty file (the
+        # one empty database D41's rebuild starts from is a state snapshot an operator uploads).
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE" > "$RUNNER_TEMP/release.json"
+          uv run --no-sync python scripts/scheduled_sync.py assets "$RUNNER_TEMP/release.json" \
+            | tee -a "$GITHUB_OUTPUT"
+      - name: Is a sync due
+        id: due
+        env:
+          ENABLED: ${{ vars.SYNC_ENABLED }}
+          INTERVAL: ${{ vars.SYNC_INTERVAL_HOURS || '2' }}
+          LAST: ${{ steps.release.outputs.latest_state_at }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "due=true" | tee -a "$GITHUB_OUTPUT"
+          elif [ "$(tr '[:upper:]' '[:lower:]' <<< "$ENABLED")" != true ]; then
+            echo "SYNC_ENABLED is not true; scheduled runs do nothing"
+            echo "due=false" | tee -a "$GITHUB_OUTPUT"
+          else
+            uv run --no-sync python scripts/scheduled_sync.py due --interval-hours "$INTERVAL" \
+              --last "$LAST" --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$GITHUB_OUTPUT"
+          fi
+      - name: Download the newest state snapshot
+        if: steps.due.outputs.due == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ steps.release.outputs.latest_state }}
+        run: |
+          mkdir -p work
+          gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" --pattern "$STATE" --dir work
+          gunzip "work/$STATE"
+          mv "work/${STATE%.gz}" work/activity.db
+      - name: Highest sync run before this one
+        id: before
+        if: steps.due.outputs.due == 'true'
+        run: uv run --no-sync python scripts/scheduled_sync.py last-run work/activity.db | tee -a "$GITHUB_OUTPUT"
+      - name: Migrate to head
+        if: steps.due.outputs.due == 'true'
+        run: uv run --no-sync alembic upgrade head
+      - name: Public tracking configuration
+        id: repos
+        if: steps.due.outputs.due == 'true'
+        # SKIP is split into one argument per repository. Without --repo, the sync marks a stored
+        # repository this file no longer lists untracked (D27).
+        run: |
+          uv run --no-sync python scripts/scheduled_sync.py public-config --skip $SKIP \
+            --out "$RUNNER_TEMP/tracking.public.toml" | tee -a "$GITHUB_OUTPUT"
+      - name: Sync
+        id: sync
+        if: steps.due.outputs.due == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TRACKING_CONFIG_PATH: ${{ steps.repos.outputs.config }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ALLOW: ${{ inputs.allow_deletions }}
+          PRUNE_UNTRACKED: ${{ inputs.prune_untracked }}
+        run: |
+          if [ ! -f "$TRACKING_CONFIG_PATH" ]; then
+            echo "::error::the public tracking configuration '$TRACKING_CONFIG_PATH' is missing"; exit 1
+          fi
+          args=()
+          # Every word of the input, across lines, counts as an entry.
+          read -r -d '' -a entries <<< "$ALLOW" || true
+          if [ "${#entries[@]}" -gt 1 ]; then
+            echo "::error::allow_deletions takes one OWNER/NAME=N, not ${#entries[@]}"
+            exit 1
+          fi
+          for entry in "${entries[@]}"; do args+=(--allow-deletions "$entry"); done
+          if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+          if [ "$PRUNE_UNTRACKED" = true ]; then args+=(--prune-untracked); fi
+          set +e
+          uv run --no-sync ghactivity sync --max-minutes 50 "${args[@]}"
+          code=$?
+          set -e
+          echo "sync_exit=$code" | tee -a "$GITHUB_OUTPUT"
+          # 0 and 2 close a run worth keeping; any other code ends the job here, saving nothing.
+          [ "$code" = 0 ] || [ "$code" = 2 ]
+      - name: Check the run and decide the dashboard copy
+        id: check
+        if: steps.due.outputs.due == 'true' && inputs.dry_run != true
+        env:
+          AFTER: ${{ steps.before.outputs.last_run }}
+          CODE: ${{ steps.sync.outputs.sync_exit }}
+          REPOS: ${{ steps.repos.outputs.repos }}
+        run: |
+          args=()
+          for repo in $REPOS; do args+=(--repo "$repo"); done
+          uv run --no-sync python scripts/scheduled_sync.py check work/activity.db \
+            --after-run "$AFTER" --sync-exit "$CODE" --dashboard-version "$DASHBOARD_VERSION" \
+            "${args[@]}" | tee -a "$GITHUB_OUTPUT"
+      - name: Snapshot
+        id: save
+        if: steps.due.outputs.due == 'true' && inputs.dry_run != true
+        env:
+          STARTED: ${{ steps.start.outputs.at }}
+        run: |
+          if ! [[ "$STARTED" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
+            echo "::error::the run start '$STARTED' is not a UTC time"; exit 1
+          fi
+          state="state-$STARTED.db.gz"
+          mkdir -p out
+          uv run --no-sync python scripts/scheduled_sync.py snapshot work/activity.db "out/$state"
+          echo "state=$state" | tee -a "$GITHUB_OUTPUT"
+          echo "saved=true" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.save.outputs.saved == 'true'
+        with:
+          name: snapshot
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+          # A re-run of this job replaces the artifact its earlier attempt uploaded.
+          overwrite: true
+
+  # Holds the write token, and runs neither the project's code nor its PyPI dependencies. It
+  # takes from the sync job only the snapshot, its name (checked against a fixed pattern and this
+  # job's own clock), and whether the dashboard copy may be replaced; what it deletes it reads
+  # from the release itself. tests/test_sync_workflow.py pins these permissions and conditions.
+  publish:
+    name: publish
+    needs: sync
+    if: needs.sync.outputs.saved == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STATE: ${{ needs.sync.outputs.state }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: snapshot
+          path: out
+      - name: Finish an interrupted dashboard replacement
+        # A run that died between deleting the old copy and renaming the new one left only the
+        # `.new` asset: rename it, whatever this run decides about its own copy.
+        run: |
+          name="dashboard-v$DASHBOARD_VERSION.db.gz"
+          names=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE" \
+            --jq '.assets[] | select(.state == "uploaded") | "\(.id) \(.name)"')
+          if ! awk -v n="$name" '$2 == n { found = 1 } END { exit !found }' <<< "$names"; then
+            new=$(awk -v n="$name.new" '$2 == n { print $1 }' <<< "$names")
+            if [[ "$new" =~ ^[0-9]+$ ]]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$new" -f name="$name" > /dev/null
+              echo "::warning::restored $name from an interrupted replacement"
+            fi
+          fi
+      - name: Upload the state snapshot
+        id: upload
+        # A re-run of an older run's publish would otherwise put its older data back; a re-run of
+        # this run's publish finds its snapshot already uploaded and goes on to the copy, or
+        # replaces (--clobber) an upload of it that failed part way. A name after this job's own
+        # clock would make every later run refuse to start (scheduled_sync.py due).
+        run: |
+          if ! [[ "$STATE" =~ ^state-([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z\.db\.gz$ ]]; then
+            echo "::error::'$STATE' is not a state snapshot name"; exit 1
+          fi
+          m=("${BASH_REMATCH[@]}")
+          if ! at=$(date -u -d "${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z" +%s 2> /dev/null); then
+            echo "::error::'$STATE' does not name a UTC time; nothing was published"; exit 1
+          fi
+          if [ "$at" -gt "$(date -u +%s)" ]; then
+            echo "::error::$STATE is named after now; nothing was published"; exit 1
+          fi
+          newest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE" --jq \
+            '[.assets[] | select(.state == "uploaded") | .name | select(test("^state-[0-9]{8}T[0-9]{6}Z[.]db[.]gz$"))] | max // ""')
+          if [ "$STATE" = "$newest" ]; then
+            echo "$STATE is already uploaded"
+          elif [ -n "$newest" ] && ! [[ "$STATE" > "$newest" ]]; then
+            echo "::error::$STATE is older than the published $newest; nothing was published"
+            exit 1
+          else
+            gh release upload "$RELEASE" "out/$STATE" --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+      - name: Replace the dashboard copy
+        if: needs.sync.outputs.publish_dashboard == 'true'
+        # Upload under a new name, then delete the old copy and rename: the copy is missing only
+        # between the delete and the rename, never for the length of an upload.
+        run: |
+          name="dashboard-v$DASHBOARD_VERSION.db.gz"
+          asset_id() {
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE" \
+              --jq ".assets[] | select(.name == \"$1\") | .id"
+          }
+          delete() {
+            for id in $(asset_id "$1"); do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+            done
+          }
+          cp "out/$STATE" "out/$name.new"
+          delete "$name.new"
+          gh release upload "$RELEASE" "out/$name.new" --repo "$GITHUB_REPOSITORY"
+          new=$(asset_id "$name.new")
+          # Delete the old copy only once the new one is listed under one id.
+          if ! [[ "$new" =~ ^[0-9]+$ ]]; then
+            echo "::error::$name.new is not listed under one asset id ('$new'); the old copy is kept"; exit 1
+          fi
+          delete "$name"
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$new" -f name="$name" > /dev/null
+      # Right after the copy is replaced, so a failure in the housekeeping below never leaves a
+      # new copy unbuilt.
+      - name: Start the Amplify build
+        if: needs.sync.outputs.publish_dashboard == 'true'
+        env:
+          WEBHOOK: ${{ secrets.AMPLIFY_WEBHOOK_URL }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "::error::the AMPLIFY_WEBHOOK_URL secret is not set; the dashboard was not rebuilt"
+            exit 1
+          fi
+          curl -fsS --max-time 30 --retry 3 --retry-all-errors -X POST \
+            -H "Content-Type: application/json" -d "{}" "$WEBHOOK" > /dev/null
+      # The housekeeping below runs once this run's snapshot is uploaded, whether or not the
+      # dashboard copy or its build failed, so a missing webhook secret does not pile up snapshots.
+      - name: Prune old state snapshots
+        if: ${{ !cancelled() && steps.upload.outcome == 'success' }}
+        # Read from the release, never from the sync job: the newest KEEP_STATES uploaded state
+        # snapshots stay, $STATE always among them, and an upload that failed part way goes once
+        # it is older than $STATE. Nothing goes until $STATE itself is listed as uploaded.
+        run: |
+          if ! [[ "$KEEP_STATES" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::KEEP_STATES must be a whole number from 1, not '$KEEP_STATES'"; exit 1
+          fi
+          rows=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE" --jq \
+            '.assets[] | select(.name | test("^state-[0-9]{8}T[0-9]{6}Z[.]db[.]gz$")) | "\(.name) \(.id) \(.state)"')
+          if ! awk -v s="$STATE" '$1 == s && $3 == "uploaded" { found = 1 } END { exit !found }' <<< "$rows"; then
+            echo "::warning::$STATE is not listed as uploaded yet; nothing was pruned"; exit 0
+          fi
+          old=$(awk '$3 == "uploaded" { print $1, $2 }' <<< "$rows" | sort -r | tail -n +"$((KEEP_STATES + 1))")
+          unfinished=$(awk -v s="$STATE" '$3 != "uploaded" && $1 < s { print $1, $2 }' <<< "$rows")
+          while read -r name id; do
+            if [ -z "$name" ] || [ "$name" = "$STATE" ] || ! [[ "$id" =~ ^[0-9]+$ ]]; then continue; fi
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+            echo "deleted $name"
+          done <<< "$old"$'\n'"$unfinished"
+      - name: Keep the schedule enabled
+        if: ${{ !cancelled() && steps.upload.outcome == 'success' }}
+        # GitHub disables a public repository's schedule after 60 days without activity; a
+        # contents API commit after 7 quiet days keeps it on. A GITHUB_TOKEN commit starts no
+        # workflow, and the file has the form the pre-commit file hooks accept.
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .commit.committer.date)
+          if [ $(( $(date -u +%s) - $(date -u -d "$last" +%s) )) -lt 604800 ]; then exit 0; fi
+          path=data/last-sync.json
+          content=$(printf '{\n  "state": "%s"\n}\n' "$STATE" | base64 -w0)
+          # On a 404, gh prints the error body on stdout: take the sha only from a call that succeeded.
+          if ! sha=$(gh api "repos/$GITHUB_REPOSITORY/contents/$path" --jq .sha 2>/dev/null); then
+            sha=
+          fi
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/$path" \
+            -f message="data: record the last scheduled sync" -f content="$content" \
+            ${sha:+-f sha="$sha"} > /dev/null
+
+  # A skipped job reports success, so this job is what makes an unpublished run red.
+  report:
+    name: report
+    needs: [sync, publish]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every step that was due ran, and the dashboard copy was replaced
+        env:
+          SYNC: ${{ needs.sync.result }}
+          PUBLISH: ${{ needs.publish.result }}
+          DUE: ${{ needs.sync.outputs.due }}
+          CODE: ${{ needs.sync.outputs.sync_exit }}
+          DASHBOARD: ${{ needs.sync.outputs.publish_dashboard }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$SYNC" = success ] || fail "the sync job did not succeed ($SYNC)"
+          if [ "$DUE" != true ]; then echo "no sync was due"; exit 0; fi
+          if [ "$DRY_RUN" = true ]; then
+            [ "$CODE" = 0 ] || fail "the dry run's sync exited ${CODE:-nothing}"
+            echo "dry run: sync exited 0"; exit 0
+          fi
+          [ "$GITHUB_REF" = refs/heads/main ] || fail "a run publishes only from main"
+          [ "$PUBLISH" = success ] || fail "the publish job did not succeed ($PUBLISH)"
+          copy=held; [ "$DASHBOARD" = true ] && copy=replaced
+          [ "$CODE" = 0 ] || fail "the sync exited ${CODE:-nothing}; its state was saved and the dashboard copy $copy"
+          [ "$DASHBOARD" = true ] || fail "the dashboard copy was held: see the check step"
+          echo "synced, saved, and published"

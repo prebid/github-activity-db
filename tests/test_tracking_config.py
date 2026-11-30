@@ -16,7 +16,8 @@ from github_activity_db.tracking import (
     load_tracking_config,
 )
 
-# The list the hardcoded Settings.tracked_repos returned before tracking.toml.
+# The list the hardcoded Settings.tracked_repos returned before tracking.toml, then the two
+# repositories D42 adds.
 EXPECTED_REPOS = [
     "prebid/prebid-server",
     "prebid/prebid-server-java",
@@ -47,6 +48,8 @@ EXPECTED_REPOS = [
     "prebid/currency-file-generator",
     "prebid/prebidjs-releaser",
     "prebid/automation-testing",
+    "prebid/pbs-review-tooling",
+    "prebid/pbs-review-records",
 ]
 
 

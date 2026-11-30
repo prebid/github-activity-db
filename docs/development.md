@@ -255,6 +255,97 @@ ruff and mypy run through `uv run --no-sync`, so hooks never change the environm
   `uv pip check`) and run from outside the checkout (`scripts/wheel_smoke.py`,
   `ghactivity --help`).
 
+### Scheduled Sync
+
+`.github/workflows/sync.yml` is the interim scheduled sync (redesign plan D41; Step 6, "Interim
+scheduled sync"). It keeps release `db` current for the dashboard:
+
+- `state-<UTC time the run started>.db.gz`: the database after each run that closed with exit 0 or 2, the newest
+  12 kept. Each run starts from the newest; a release without one fails the run. The publish job
+  decides what to delete from the release itself, never from the sync job's output.
+- `dashboard-v2.db.gz`: the dashboard's copy, replaced only when every synced repository succeeded
+  (`complete`, with no item failure outside `accepted_failures`), no tracked repository was left
+  unsynced, and the schema version is 2. The dashboard's Amplify build downloads it.
+
+From D41's rebuild on (the redesign plan's Step 6, "Interim scheduled sync", rollout steps 1-2),
+everything on the release is read with the workflow's own token, so `author_association` is the
+public view. Never upload a file synced with your own token: a member's token reads private
+organization memberships as `MEMBER`, and a world-readable asset would publish them.
+
+Settings (repository Settings, Secrets and variables, Actions):
+
+| Name | Kind | Meaning |
+|------|------|---------|
+| `SYNC_ENABLED` | variable | `true` (in any case) turns on the hourly schedule; anything else and scheduled runs do nothing |
+| `SYNC_INTERVAL_HOURS` | variable | Hours between syncs, 1 to 168 (default 2); a run 30 minutes early still counts. The dashboard warns when its data is more than 8 hours old, so above about 3 hours raise its `staleAfterHours` too |
+| `AMPLIFY_WEBHOOK_URL` | secret | The Amplify incoming webhook for the dashboard's `main` branch; a run that replaces the dashboard's copy fails without it |
+
+A manual run (Actions, sync, Run workflow) always syncs, publishes only from `main`, and takes
+`dry_run` (plan only), `allow_deletions` (one `OWNER/NAME=N` for the delete guard), and
+`prune_untracked` (delete the stored repositories already marked untracked). The sync runs on a
+copy of `tracking.toml` without the private repositories (`SKIP` in the workflow) and with no
+`--repo`, so a repository dropped from `tracking.toml` is marked untracked and turns each run red
+until a run with `prune_untracked` deletes its rows. Scheduled runs and manual runs share one
+concurrency group: a new run waits for a running one and replaces a pending one, so a manual run
+queued behind a long run can be replaced by the next hourly run.
+
+To roll back:
+
+1. Set `SYNC_ENABLED` to anything but `true`, and wait for any running run to finish, so no run
+   publishes a newer state from the data being rolled back.
+2. Delete the newer `state-*` assets from the release: the next run starts from the newest one
+   left.
+3. To roll back the dashboard's copy too, delete `dashboard-v2.db.gz` and any
+   `dashboard-v2.db.gz.new`, upload the chosen state snapshot as `dashboard-v2.db.gz`, and start
+   an Amplify build.
+4. Set `SYNC_ENABLED` back to `true`.
+
+The `report` job is red when a run that was due exited 2, held the dashboard's copy, or
+published nothing; the `check` step lists why a copy was held.
+
+When the dashboard's copy is held, the `check` step's `dashboard copy held:` lines name each
+repository and its outcome. Every repository the sync covers can hold it, the 10 the dashboard
+does not show included, and the dashboard warns once its data is 8 hours old.
+
+- A failed item (`complete, with failed items`) is retried by the next run. If it fails the same
+  way every run, add a `[sync].accepted_failures` entry for it to `tracking.toml` and merge it to
+  `main`. Do not add one that names a skipped private repository: the public copy of
+  `tracking.toml` then fails to load, and every run stops until the entry is removed.
+- A time-limited run (`time_limited`, or `incomplete_index` at the deadline) holds the copy until
+  a later run finishes the catch-up; nothing needs doing.
+- `failed` or `never synced` for one repository, or `stored and tracked, not synced by this run`,
+  needs the run's log: a renamed repository, for example, holds the copy until `tracking.toml`
+  names it.
+
+Rebuilding from an empty database (done once, in D41's rollout, and again only if every state
+snapshot must be replaced):
+
+1. Unset `SYNC_ENABLED` and wait for any running run to finish.
+2. Delete every `state-*` asset and the dashboard's copy. Until a run publishes a new copy, every
+   dashboard build fails to download it; set the dashboard's Amplify variable
+   `DASHBOARD_SKIP_ACTIVITY_DOWNLOAD=true` if it must deploy meanwhile (it then ships its
+   committed data).
+3. Upload an empty database as the first state snapshot, named for the current UTC time (below).
+4. Run by hand, or set `SYNC_ENABLED=true` with `SYNC_INTERVAL_HOURS=1`, until a run publishes the
+   copy (about 5 to 7 runs at the workflow token's budget). Check the first published state's
+   `author_association` before the second run.
+5. Set `SYNC_ENABLED=true` (if it is not), `SYNC_INTERVAL_HOURS` back to 4 (D42), and remove
+   `DASHBOARD_SKIP_ACTIVITY_DOWNLOAD` if step 2 set it: a stopped schedule turns nothing red.
+
+```bash
+mkdir -p rebuild/out && DATABASE_URL=sqlite+aiosqlite:///./rebuild/activity.db uv run alembic upgrade head
+uv run python scripts/scheduled_sync.py snapshot rebuild/activity.db "rebuild/out/state-$(date -u +%Y%m%dT%H%M%SZ).db.gz"
+```
+
+To run a step of the workflow locally:
+
+```bash
+uv run python scripts/scheduled_sync.py public-config --skip prebid/prebid-agent-skills prebid/repo-activity-dashboard prebid/prebidjs-releaser prebid/automation-testing prebid/pbs-review-tooling --out tracking.public.toml
+# check takes every repository the run synced, as public-config printed them:
+uv run python scripts/scheduled_sync.py check work/activity.db --after-run 1 --sync-exit 0 --dashboard-version 2 $(printf -- '--repo %s ' prebid/go-gdpr prebid/openrtb)
+mkdir -p out && uv run python scripts/scheduled_sync.py snapshot work/activity.db out/state-20261108T141700Z.db.gz
+```
+
 ## Project Configuration
 
 All configuration is in `pyproject.toml`:
