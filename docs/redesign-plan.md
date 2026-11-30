@@ -1499,7 +1499,9 @@ Scope:
   `src/`, counting the spellings its docstring lists (including `@no_type_check` and the isort
   skip comments); ruff `PGH004` rejects blanket `noqa`. `check-added-large-files` checks every
   file (`github_activity.db` exempt until Step 6).
-- Build inputs pinned: GitHub Actions and `pre-commit-hooks` by commit SHA, uv 0.7.10, the
+- Build inputs pinned: GitHub Actions and `pre-commit-hooks` by commit SHA, uv (0.13.6 since
+  2026-11-30, in `check.yml` and `sync.yml` alike; 0.7.10 before, which six published advisories
+  name, among them a CA store that trusts a compromised root, GHSA-hq85-5cpj-mr62), the
   hatchling build backend; the built-wheel job builds with hash-checked build dependencies
   (`build-constraints.txt`) and installs locked dependencies with hash checking.
 - Fix the existing lint and format findings under the locked ruff.
