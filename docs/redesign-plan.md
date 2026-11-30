@@ -38,7 +38,7 @@ audited for silent failures and silently wrong data under D37, and D38 records t
 | 3 | New schema, PR sync engine, cutover (pull requests 3a, 3b-1, 3b-2a-1, 3b-2a-2a, 3b-2a-2b-1, 3b-2a-2b-2, 3b-2a-2c, 3b-2a-2d, 3b-2a-3, 3b-2b-1, and 3b-2b-2) | in progress: 3a done (PR #11), 3b-1 done (PR #14), 3b-2a-1 done (PR #19), 3b-2a-2a done (PR #21), 3b-2a-2b-1 done (PR #24), 3b-2a-2b-2 done (PR #25), 3b-2a-2c done (PR #26), 3b-2a-2d done (PR #30) |
 | 4 | Issues, closing-issue links, and default-branch activity (pull requests 4a and 4b) | not started |
 | 5 | Full bootstrap and verification (pull request 5, and 5b when Step 5 does not show that every measured edit kind changes `updatedAt`, or finds an index contradiction that recurs) | not started |
-| 6 | Scheduled sync and publication | in progress: the interim scheduled sync for the dashboard (D41), Phase 1 (PR #32) |
+| 6 | Scheduled sync and publication | in progress: the interim scheduled sync for the dashboard (D41), Phase 1 (PR #32) and Phase 2, the private repositories through the GitHub App |
 | 7 | Documentation rewrite and code audit | not started |
 
 ## 1. Scope
@@ -66,7 +66,7 @@ Within scope the database collects and distinguishes data and never interprets i
 | D7 | No timeline history. The database mirrors GitHub's current state: a value GitHub changes is overwritten, except that a null actor never replaces a reference D28 keeps (the row's `*_reported` column records it); a child row a re-hydration no longer returns is removed (5.3 step 6); an item GitHub no longer lists is removed (5.3 step 7). History the database could keep instead is later work (section 9). |
 | D8 | Labels are stored as currently applied, with no history, by name and GitHub's label id; each repository's current label set is stored with its color, description, and default flag. |
 | D9 | The database file is published as a GitHub release asset. Data from the private tracked repositories (`prebid-agent-skills`, from 2026-10-18 `prebidjs-releaser` and `automation-testing`, D13, and from 2026-11-30 `pbs-review-tooling` and `repo-activity-dashboard`, D42) is included. The release is in the public repository `prebid/github-activity-db`, so every asset is world-readable, private-repository rows included; that is accepted (the data is not proprietary, and the maintainer may make `prebid-agent-skills` public). What GitHub shows only an organization's members is not accepted: from D41's rebuild on, a published `author_association` is the public view, read without a member's token. The release is the only published copy: no hosted database server is run, since its storage is not worth the cost (the maintainer, 2026-10-18); each consumer downloads the latest snapshot and queries its own copy (5.6, "Consumer access"). |
-| D10 | The scheduled sync authenticates as a GitHub App installed on the `prebid` organization. Until D41's Phase 2, the interim sync uses the workflow's own token and skips the private repositories (D41). |
+| D10 | The scheduled sync authenticates as a GitHub App installed on the `prebid` organization. Until D41's Phase 2, the interim sync uses the workflow's own token and skips the private repositories (D41); from Phase 2 it mints the App's token for each run, with read access to Contents, Issues, Metadata, and Pull requests and never Members (Step 6, "Interim scheduled sync"). |
 | D11 | The scheduled sync runs every 6 hours. For the interim sync, superseded on 2026-11-08 by D41: the interval is a repository variable, 2 hours by default. Step 6's re-plan of 5.6 adopts it; until then 5.6's 6-hour schedule, 28-pair retention, and 13-hour staleness rule describe Step 6's design, not the running sync. |
 | D12 | `classify_tags` and `ai_summary` are removed. AI enrichment is out of scope (section 1); where its output would live is decided when it is planned, apart from GitHub's facts (D29). |
 | D13 | The tracked repositories are those `tracking.toml` lists. On 2026-10-18 the maintainer added the `prebid` repositories pushed to since 2025-04-18 that hold content and were not tracked: `prebid-cache`, `user-sync`, `shared-id`, `Shared-id-v2`, `prebid-mobile-ios-adapters`, `prebid-js-build-generator`, `code-scanner`, `currency-file`, `currency-file-generator`, and the private `prebidjs-releaser` and `automation-testing` (section 7, "Added repositories"); `prebid-im-streamlit` (retired, the maintainer's decision), `marketing-email-bot`, and the empty or placeholder private repositories are not tracked. Until then this decision added none. On 2026-11-30 the maintainer added `pbs-review-tooling` and `pbs-review-records` (D42). CI check status and releases are out of scope. |
@@ -2506,14 +2506,27 @@ can hold the copy, the 10 the dashboard does not show included; `docs/developmen
 to do when it is held. An `accepted_failures` entry naming a skipped private repository makes the
 public copy of `tracking.toml` fail to load, which stops every run until Phase 2.
 
-Phase 2: the private repositories. A GitHub App with read access to Contents, Pull requests,
-Issues, and Metadata, and no Members permission, so the published `author_association` stays the
-public view, installed on every `prebid` repository, its app ID and private key stored as
-secrets; the sync job mints its token with `actions/create-github-app-token` right before the
-Sync step (valid for an hour, longer than `--max-minutes 50` from then), the skip list is removed
-and the sync runs on `tracking.toml` itself, and before the first App run publishes, its reads
-are compared with the workflow token's and checked as in steps 4, 5, and 7 (not against a
-member's token, whose `author_association` differs by design).
+Phase 2 (one pull request, on Phase 1's): the private repositories (D42 lists the five). A GitHub
+App with read access to Contents, Pull requests, Issues, and Metadata, no organization permission,
+so no Members permission and the published `author_association` stays the public view, and no
+webhook, installed on the tracked repositories (the maintainer creates it; a repository added to
+`tracking.toml` is added to the installation too). Its client ID is the repository variable
+`SYNC_APP_CLIENT_ID` and a private key of it the secret `SYNC_APP_PRIVATE_KEY`. A due run checks
+first that both are set (the `App settings` step reads whether the secret is set, never its
+value) and stops before the download when they are not. The sync job mints its token with
+`actions/create-github-app-token`, pinned by commit, right before the Sync step (valid for an
+hour, longer than `--max-minutes 50` from then), for the organization's installation, asking for
+read access to those four permissions only, whatever the App holds. Only the Sync step reads the
+token, and it leaves the job in no output; the release reads keep the workflow's own token. The
+skip list is removed: `public-config` runs without `--skip`, so the copy the sync runs on is
+`tracking.toml` itself, all 31 repositories, every one of which can hold the dashboard's copy,
+the 13 the dashboard does not show included. `tests/test_sync_workflow.py` runs the new shell
+step on both sides and adds to the contract the sync job's outputs, the steps that read the
+App's token, and the action and permissions it is minted with, with negative cases on edited
+copies (another step reading the token, the token in a job output, a Members permission, and
+write access; D39). Before the first App run publishes, its reads are compared with the workflow
+token's (the last state Phase 1 published against the App run's) and checked as in steps 4, 5,
+and 7 (not against a member's token, whose `author_association` differs by design).
 
 #### Step 6a to 6c
 

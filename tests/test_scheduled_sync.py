@@ -169,34 +169,18 @@ def test_public_config_refuses_a_result_that_does_not_load(tmp_path: Path) -> No
     assert not out.exists()
 
 
-def _workflow_skip_list() -> list[str]:
-    """The private repositories sync.yml's SKIP names (D41 Phase 1)."""
-    (line,) = [line for line in WORKFLOW.read_text().splitlines() if line.startswith("  SKIP: ")]
-    return line.removeprefix("  SKIP: ").split()
-
-
-def test_the_workflow_syncs_tracking_toml_without_exactly_the_private_repositories(
-    tmp_path: Path,
-) -> None:
-    skip = _workflow_skip_list()
-    assert skip == [
-        "prebid/prebid-agent-skills",
-        "prebid/repo-activity-dashboard",
-        "prebid/prebidjs-releaser",
-        "prebid/automation-testing",
-        "prebid/pbs-review-tooling",
-    ]
-    result, out = _public(tmp_path, *skip)
+def test_the_workflow_syncs_every_repository_tracking_toml_lists(tmp_path: Path) -> None:
+    """D41 Phase 2: the App reads the private repositories too, so sync.yml names no skip list
+    and the copy the sync runs on is the packaged tracking.toml, all 31 repositories."""
+    workflow = WORKFLOW.read_text()
+    assert ("SKIP" in workflow, "--skip" in workflow) == (False, False)
+    assert workflow.count("scripts/scheduled_sync.py public-config") == 1
+    result, out = _public(tmp_path)
     assert (result.returncode, result.stderr) == (0, "")
     packaged = load_tracking_config()
-    expected = [name for name in packaged.full_names if name not in skip]
-    assert result.stdout == f"config={out}\nrepos={' '.join(expected)}\n"
-    written = load_tracking_config(out)
-    assert written.full_names == expected
-    assert written.model_copy(update={"repositories": packaged.repositories}) == packaged
-    # Every skipped name is configured, so exactly five fewer are synced than tracked: 26 of 31.
-    assert len(packaged.full_names) - len(expected) == len(skip) == 5
-    assert (len(packaged.full_names), len(expected)) == (31, 26)
+    assert result.stdout == f"config={out}\nrepos={' '.join(packaged.full_names)}\n"
+    assert load_tracking_config(out) == packaged
+    assert len(packaged.full_names) == 31
 
 
 # assets -----------------------------------------------------------------------------------------

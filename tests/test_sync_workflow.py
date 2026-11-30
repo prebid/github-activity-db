@@ -279,10 +279,35 @@ def test_due_asks_the_script_on_an_enabled_schedule(runner: Runner, enabled: str
     ]
 
 
-def test_the_public_configuration_skips_the_workflows_private_repositories(runner: Runner) -> None:
-    result = runner.run("Public tracking configuration", FAKE_UV_STDOUT="config=x\nrepos=a b\n")
+APP_SETTINGS = (
+    "::error::the SYNC_APP_CLIENT_ID variable and the SYNC_APP_PRIVATE_KEY secret are not both "
+    "set; nothing was synced"
+)
+
+
+@pytest.mark.parametrize(
+    ("client_id", "has_key", "errors"),
+    [
+        pytest.param("Iv23liSyncApp", "true", [], id="both set"),
+        pytest.param("", "true", [APP_SETTINGS], id="no client id"),
+        pytest.param("Iv23liSyncApp", "false", [APP_SETTINGS], id="no private key"),
+        pytest.param("", "false", [APP_SETTINGS], id="neither"),
+    ],
+)
+def test_the_app_settings_must_both_be_set(
+    runner: Runner, client_id: str, has_key: str, errors: list[str]
+) -> None:
+    """The step reads whether the secret is set, never its value."""
+    result = runner.run("App settings", CLIENT_ID=client_id, HAS_KEY=has_key)
+    assert (result.returncode, _errors(result)) == (1 if errors else 0, errors)
+    assert runner.calls() == []
+
+
+def test_the_tracking_configuration_skips_no_repository(runner: Runner) -> None:
+    """D41 Phase 2: the App reads every tracked repository, so the workflow names no skip list."""
+    result = runner.run("Tracking configuration", FAKE_UV_STDOUT="config=x\nrepos=a b\n")
     assert result.returncode == 0, result.stderr
-    skip = _workflow_env()["SKIP"].split()
+    assert "SKIP" not in _workflow_env()
     assert [call["args"] for call in runner.uv_calls()] == [
         [
             "run",
@@ -290,17 +315,15 @@ def test_the_public_configuration_skips_the_workflows_private_repositories(runne
             "python",
             "scripts/scheduled_sync.py",
             "public-config",
-            "--skip",
-            *skip,
             "--out",
-            f"{runner.temp}/tracking.public.toml",
+            f"{runner.temp}/tracking.sync.toml",
         ],
     ]
     assert runner.outputs() == {"config": "x", "repos": "a b"}
 
 
 def _sync(runner: Runner, **env: str) -> subprocess.CompletedProcess[str]:
-    config = runner.root / "tracking.public.toml"
+    config = runner.root / "tracking.sync.toml"
     config.write_text("")
     return runner.run(
         "Sync",
@@ -323,7 +346,7 @@ def _sync(runner: Runner, **env: str) -> subprocess.CompletedProcess[str]:
         pytest.param({"PRUNE_UNTRACKED": "true"}, ["--prune-untracked"], id="prune"),
     ],
 )
-def test_the_sync_runs_on_the_public_configuration_without_repo(
+def test_the_sync_runs_on_the_tracking_configuration_without_repo(
     runner: Runner, inputs: dict[str, str], extra: list[str]
 ) -> None:
     result = _sync(runner, **inputs)
@@ -331,7 +354,7 @@ def test_the_sync_runs_on_the_public_configuration_without_repo(
     assert runner.uv_calls() == [
         {
             "args": ["run", "--no-sync", "ghactivity", "sync", "--max-minutes", "50", *extra],
-            "config": str(runner.root / "tracking.public.toml"),
+            "config": str(runner.root / "tracking.sync.toml"),
         }
     ]
     assert runner.outputs() == {"sync_exit": "0"}
@@ -362,7 +385,7 @@ def test_the_sync_step_refuses_a_missing_configuration(runner: Runner) -> None:
     missing = runner.root / "absent.toml"
     result = runner.run("Sync", TRACKING_CONFIG_PATH=str(missing), ALLOW="")
     assert result.returncode == 1
-    assert _errors(result) == [f"::error::the public tracking configuration '{missing}' is missing"]
+    assert _errors(result) == [f"::error::the tracking configuration '{missing}' is missing"]
     assert runner.uv_calls() == []
 
 
@@ -796,7 +819,8 @@ def test_every_shell_step_the_tests_run_is_in_the_workflow() -> None:
     """The steps above, by name: a renamed step fails here, not silently in a test that skips."""
     names = [
         "Is a sync due",
-        "Public tracking configuration",
+        "App settings",
+        "Tracking configuration",
         "Sync",
         "Snapshot",
         "Finish an interrupted dashboard replacement",
@@ -813,7 +837,8 @@ def test_every_shell_step_the_tests_run_is_in_the_workflow() -> None:
 # The permission split -------------------------------------------------------------------------
 #
 # The shell steps above never see the jobs' permissions, triggers, or `if:` conditions, which are
-# what keep the write token away from the project's code and publishing on main. The contract
+# what keep the write token away from the project's code and publishing on main, nor which steps
+# read the App's token, which can read the private repositories (D41 Phase 2). The contract
 # below reads them from the workflow file; the negative cases feed it edited copies.
 
 
@@ -876,7 +901,8 @@ def _node(tokens: list[tuple[int, str, str | None]], pos: int, indent: int) -> t
 
 
 def _contract(text: str) -> dict[str, object]:
-    """What keeps the write token away from the project's code, read from a workflow file."""
+    """What keeps the write token away from the project's code, and the App's token inside the
+    Sync step with read access to four permissions, read from a workflow file."""
     tokens = _tokens(text)
     tree, end = _node(tokens, 0, 0)
     assert end == len(tokens), f"unread from {tokens[end]!r}"
@@ -884,7 +910,21 @@ def _contract(text: str) -> dict[str, object]:
     steps = jobs["publish"]["steps"]
     named = {step.get("name"): step for step in steps}
     runs = "\n".join(str(step.get("run", "")) for step in steps)
+    (app,) = [step for step in jobs["sync"]["steps"] if step.get("id") == "app"]
     return {
+        "sync outputs": jobs["sync"]["outputs"],
+        "app token readers": [
+            f"{job}: {step.get('name')}"
+            for job, spec in jobs.items()
+            for step in spec["steps"]
+            if "steps.app.outputs" in repr(step)
+        ],
+        "app token": {
+            "uses": str(app["uses"]).split("@")[0],
+            "permissions": {
+                key: value for key, value in app["with"].items() if key.startswith("permission-")
+            },
+        },
         "triggers": sorted(tree["on"]),
         "permissions": {
             "workflow": tree["permissions"],
@@ -913,7 +953,24 @@ PERMISSIONS = {
     "publish": {"contents": "write"},
     "report": "{}",
 }
+SYNC_OUTPUTS = {
+    "due": "${{ steps.due.outputs.due }}",
+    "sync_exit": "${{ steps.sync.outputs.sync_exit }}",
+    "publish_dashboard": "${{ steps.check.outputs.publish_dashboard }}",
+    "saved": "${{ steps.save.outputs.saved }}",
+    "state": "${{ steps.save.outputs.state }}",
+}
+APP_PERMISSIONS = {
+    "permission-contents": "read",
+    "permission-issues": "read",
+    "permission-metadata": "read",
+    "permission-pull-requests": "read",
+}
+APP_TOKEN = {"uses": "actions/create-github-app-token", "permissions": APP_PERMISSIONS}
 CONTRACT = {
+    "sync outputs": SYNC_OUTPUTS,
+    "app token readers": ["sync: Sync"],
+    "app token": APP_TOKEN,
     "triggers": ["schedule", "workflow_dispatch"],
     "permissions": PERMISSIONS,
     "publish if": "needs.sync.outputs.saved == 'true' && github.ref == 'refs/heads/main'",
@@ -927,10 +984,12 @@ CONTRACT = {
 
 def test_the_workflow_keeps_its_permission_split() -> None:
     """Only publish can write; it runs from main on the two triggers, executes no project code,
-    and its housekeeping waits for its own upload."""
+    and its housekeeping waits for its own upload. Only the Sync step reads the App's token,
+    which is asked for read access to four permissions and leaves the job in no output."""
     found = _contract(WORKFLOW.read_text())
     assert found == CONTRACT
-    assert (len(found), len(PERMISSIONS)) == (8, 4)
+    assert (len(found), len(PERMISSIONS)) == (11, 4)
+    assert (len(SYNC_OUTPUTS), len(APP_PERMISSIONS)) == (5, 4)
 
 
 def _replace(old: str, new: str) -> Callable[[str], str]:
@@ -1000,6 +1059,49 @@ def _append(extra: str) -> Callable[[str], str]:
             ),
             {"prune": {"id": None, "if": "${{ always() }}"}},
             id="pruning runs after a failed upload",
+        ),
+        pytest.param(
+            _replace(
+                "          STARTED: ${{ steps.start.outputs.at }}\n",
+                "          STARTED: ${{ steps.start.outputs.at }}\n"
+                "          GITHUB_TOKEN: ${{ steps.app.outputs.token }}\n",
+            ),
+            {"app token readers": ["sync: Sync", "sync: Snapshot"]},
+            id="another step reads the App's token",
+        ),
+        pytest.param(
+            _replace(
+                "      state: ${{ steps.save.outputs.state }}\n",
+                "      state: ${{ steps.save.outputs.state }}\n"
+                "      token: ${{ steps.app.outputs.token }}\n",
+            ),
+            {"sync outputs": {**SYNC_OUTPUTS, "token": "${{ steps.app.outputs.token }}"}},
+            id="the App's token leaves the sync job",
+        ),
+        pytest.param(
+            _replace(
+                "          permission-pull-requests: read\n",
+                "          permission-pull-requests: read\n          permission-members: read\n",
+            ),
+            {
+                "app token": {
+                    **APP_TOKEN,
+                    "permissions": {**APP_PERMISSIONS, "permission-members": "read"},
+                }
+            },
+            id="the App's token is asked for Members",
+        ),
+        pytest.param(
+            _replace(
+                "          permission-contents: read\n", "          permission-contents: write\n"
+            ),
+            {
+                "app token": {
+                    **APP_TOKEN,
+                    "permissions": {**APP_PERMISSIONS, "permission-contents": "write"},
+                }
+            },
+            id="the App's token is asked to write",
         ),
     ],
 )

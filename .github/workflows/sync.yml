@@ -1,5 +1,6 @@
 # The scheduled sync (redesign plan D41). Every SYNC_INTERVAL_HOURS (repository variable, default
-# 2) it syncs the tracked public repositories into the newest state snapshot on release `db` and
+# 2) it syncs the tracked repositories, reading GitHub as the sync's GitHub App (D10, D41 Phase 2),
+# into the newest state snapshot on release `db` and
 # saves the closed run as a new state snapshot, the newest KEEP_STATES kept. When every synced
 # repository succeeded, no other tracked repository is stored, and the file's schema version is
 # the dashboard's, it also replaces the dashboard's copy, `dashboard-v<version>.db.gz`, and starts
@@ -47,9 +48,6 @@ env:
   KEEP_STATES: "12"
   # The schema version the dashboard reads (db/schema.py SCHEMA_VERSION); its copy is named after it.
   DASHBOARD_VERSION: "2"
-  # D41 Phase 1: the workflow's own token reads public repositories only, so the sync runs on a
-  # copy of tracking.toml without the five private ones (D42).
-  SKIP: prebid/prebid-agent-skills prebid/repo-activity-dashboard prebid/prebidjs-releaser prebid/automation-testing prebid/pbs-review-tooling
   # alembic/env.py refuses any file named github_activity.db (D26).
   DATABASE_URL: sqlite+aiosqlite:///./work/activity.db
 
@@ -109,6 +107,18 @@ jobs:
             uv run --no-sync python scripts/scheduled_sync.py due --interval-hours "$INTERVAL" \
               --last "$LAST" --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | tee -a "$GITHUB_OUTPUT"
           fi
+      - name: App settings
+        if: steps.due.outputs.due == 'true'
+        env:
+          CLIENT_ID: ${{ vars.SYNC_APP_CLIENT_ID }}
+          # Whether the secret is set, never its value.
+          HAS_KEY: ${{ secrets.SYNC_APP_PRIVATE_KEY != '' }}
+        # Before the download and the migration, so a run that cannot read GitHub stops at once.
+        run: |
+          if [ -z "$CLIENT_ID" ] || [ "$HAS_KEY" != true ]; then
+            echo "::error::the SYNC_APP_CLIENT_ID variable and the SYNC_APP_PRIVATE_KEY secret are not both set; nothing was synced"
+            exit 1
+          fi
       - name: Download the newest state snapshot
         if: steps.due.outputs.due == 'true'
         env:
@@ -126,26 +136,44 @@ jobs:
       - name: Migrate to head
         if: steps.due.outputs.due == 'true'
         run: uv run --no-sync alembic upgrade head
-      - name: Public tracking configuration
+      - name: Tracking configuration
         id: repos
         if: steps.due.outputs.due == 'true'
-        # SKIP is split into one argument per repository. Without --repo, the sync marks a stored
-        # repository this file no longer lists untracked (D27).
+        # The App reads every tracked repository, so nothing is skipped: the copy is tracking.toml
+        # as the script loaded it, and the repositories it prints are the ones the check expects.
+        # Without --repo, the sync marks a stored repository this file no longer lists untracked
+        # (D27).
         run: |
-          uv run --no-sync python scripts/scheduled_sync.py public-config --skip $SKIP \
-            --out "$RUNNER_TEMP/tracking.public.toml" | tee -a "$GITHUB_OUTPUT"
+          uv run --no-sync python scripts/scheduled_sync.py public-config \
+            --out "$RUNNER_TEMP/tracking.sync.toml" | tee -a "$GITHUB_OUTPUT"
+      # Minted right before the sync: an installation token lasts an hour, longer than
+      # --max-minutes 50 from here. It is asked for read access to these four permissions only,
+      # whatever the App holds, and never for Members, so `author_association` stays the public
+      # view (D41). Only the Sync step reads it; tests/test_sync_workflow.py pins that.
+      - name: App token
+        id: app
+        if: steps.due.outputs.due == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+          permission-issues: read
+          permission-metadata: read
+          permission-pull-requests: read
       - name: Sync
         id: sync
         if: steps.due.outputs.due == 'true'
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
           TRACKING_CONFIG_PATH: ${{ steps.repos.outputs.config }}
           DRY_RUN: ${{ inputs.dry_run }}
           ALLOW: ${{ inputs.allow_deletions }}
           PRUNE_UNTRACKED: ${{ inputs.prune_untracked }}
         run: |
           if [ ! -f "$TRACKING_CONFIG_PATH" ]; then
-            echo "::error::the public tracking configuration '$TRACKING_CONFIG_PATH' is missing"; exit 1
+            echo "::error::the tracking configuration '$TRACKING_CONFIG_PATH' is missing"; exit 1
           fi
           args=()
           # Every word of the input, across lines, counts as an entry.
