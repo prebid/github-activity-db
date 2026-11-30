@@ -8,7 +8,8 @@ exits 1 with its reason on stderr when it refuses.
   repositories, in order, with every other setting unchanged; it prints the file and the
   repositories it lists. The sync runs on it without ``--repo``, so D27 marks a stored repository
   it no longer lists untracked. A ``--skip`` entry tracking.toml does not list is refused, so a
-  stale skip list fails the run.
+  stale skip list fails the run. Since D41's Phase 2 the workflow passes no ``--skip``: the
+  sync's GitHub App reads every tracked repository, so the file written is tracking.toml itself.
 - ``assets RELEASE_JSON``: from GitHub's release response, the newest uploaded state snapshot
   (``state-<UTC time>.db.gz``) and its time. A release without a state snapshot is refused, and
   so is a state snapshot whose name is not a UTC time: no run creates its own empty database. (The

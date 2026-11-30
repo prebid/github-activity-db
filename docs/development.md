@@ -268,9 +268,19 @@ scheduled sync"). It keeps release `db` current for the dashboard:
   unsynced, and the schema version is 2. The dashboard's Amplify build downloads it.
 
 From D41's rebuild on (the redesign plan's Step 6, "Interim scheduled sync", rollout steps 1-2),
-everything on the release is read with the workflow's own token, so `author_association` is the
+everything on the release is read with the workflow's own token or, from Phase 2 on, as the
+sync's GitHub App, which holds no Members permission, so `author_association` is the
 public view. Never upload a file synced with your own token: a member's token reads private
 organization memberships as `MEMBER`, and a world-readable asset would publish them.
+
+The sync reads GitHub as a GitHub App (D10, D41 Phase 2), so it reads the private tracked
+repositories without anyone's personal token. The App has read access to Contents, Issues,
+Metadata, and Pull requests, no organization permission, and no webhook, and is installed on
+the tracked repositories. Each run asks for a token with read access to those four permissions
+only, right before the sync; it lasts an hour and only the Sync step reads it. To replace the
+key, generate a new private key on the App's page, store it as `SYNC_APP_PRIVATE_KEY`, and
+delete the old key there. A repository added to `tracking.toml` must also be added to the App's
+installation, or its resolve fails and the dashboard's copy is held.
 
 Settings (repository Settings, Secrets and variables, Actions):
 
@@ -279,11 +289,13 @@ Settings (repository Settings, Secrets and variables, Actions):
 | `SYNC_ENABLED` | variable | `true` (in any case) turns on the hourly schedule; anything else and scheduled runs do nothing |
 | `SYNC_INTERVAL_HOURS` | variable | Hours between syncs, 1 to 168 (default 2); a run 30 minutes early still counts. The dashboard warns when its data is more than 8 hours old, so above about 3 hours raise its `staleAfterHours` too |
 | `AMPLIFY_WEBHOOK_URL` | secret | The Amplify incoming webhook for the dashboard's `main` branch; a run that replaces the dashboard's copy fails without it |
+| `SYNC_APP_CLIENT_ID` | variable | The client ID of the sync's GitHub App (on the App's page); a due run stops before it reads anything without it |
+| `SYNC_APP_PRIVATE_KEY` | secret | A private key of that App, the whole `.pem` file; a due run stops before it reads anything without it |
 
 A manual run (Actions, sync, Run workflow) always syncs, publishes only from `main`, and takes
 `dry_run` (plan only), `allow_deletions` (one `OWNER/NAME=N` for the delete guard), and
 `prune_untracked` (delete the stored repositories already marked untracked). The sync runs on a
-copy of `tracking.toml` without the private repositories (`SKIP` in the workflow) and with no
+copy of `tracking.toml`, every repository it lists, with no
 `--repo`, so a repository dropped from `tracking.toml` is marked untracked and turns each run red
 until a run with `prune_untracked` deletes its rows. Scheduled runs and manual runs share one
 concurrency group: a new run waits for a running one and replaces a pending one, so a manual run
@@ -304,13 +316,12 @@ The `report` job is red when a run that was due exited 2, held the dashboard's c
 published nothing; the `check` step lists why a copy was held.
 
 When the dashboard's copy is held, the `check` step's `dashboard copy held:` lines name each
-repository and its outcome. Every repository the sync covers can hold it, the 10 the dashboard
+repository and its outcome. Every repository the sync covers can hold it, the 13 the dashboard
 does not show included, and the dashboard warns once its data is 8 hours old.
 
 - A failed item (`complete, with failed items`) is retried by the next run. If it fails the same
   way every run, add a `[sync].accepted_failures` entry for it to `tracking.toml` and merge it to
-  `main`. Do not add one that names a skipped private repository: the public copy of
-  `tracking.toml` then fails to load, and every run stops until the entry is removed.
+  `main`.
 - A time-limited run (`time_limited`, or `incomplete_index` at the deadline) holds the copy until
   a later run finishes the catch-up; nothing needs doing.
 - `failed` or `never synced` for one repository, or `stored and tracked, not synced by this run`,
@@ -327,7 +338,8 @@ snapshot must be replaced):
    committed data).
 3. Upload an empty database as the first state snapshot, named for the current UTC time (below).
 4. Run by hand, or set `SYNC_ENABLED=true` with `SYNC_INTERVAL_HOURS=1`, until a run publishes the
-   copy (about 5 to 7 runs at the workflow token's budget). Check the first published state's
+   copy (5 to 7 runs at the workflow token's budget of 1,000 GraphQL points an hour; the App's
+   budget was not measured). Check the first published state's
    `author_association` before the second run.
 5. Set `SYNC_ENABLED=true` (if it is not), `SYNC_INTERVAL_HOURS` back to 4 (D42), and remove
    `DASHBOARD_SKIP_ACTIVITY_DOWNLOAD` if step 2 set it: a stopped schedule turns nothing red.
@@ -340,7 +352,7 @@ uv run python scripts/scheduled_sync.py snapshot rebuild/activity.db "rebuild/ou
 To run a step of the workflow locally:
 
 ```bash
-uv run python scripts/scheduled_sync.py public-config --skip prebid/prebid-agent-skills prebid/repo-activity-dashboard prebid/prebidjs-releaser prebid/automation-testing prebid/pbs-review-tooling --out tracking.public.toml
+uv run python scripts/scheduled_sync.py public-config --out tracking.sync.toml
 # check takes every repository the run synced, as public-config printed them:
 uv run python scripts/scheduled_sync.py check work/activity.db --after-run 1 --sync-exit 0 --dashboard-version 2 $(printf -- '--repo %s ' prebid/go-gdpr prebid/openrtb)
 mkdir -p out && uv run python scripts/scheduled_sync.py snapshot work/activity.db out/state-20261108T141700Z.db.gz
