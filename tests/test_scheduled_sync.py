@@ -181,8 +181,10 @@ def test_the_workflow_syncs_tracking_toml_without_exactly_the_private_repositori
     skip = _workflow_skip_list()
     assert skip == [
         "prebid/prebid-agent-skills",
+        "prebid/repo-activity-dashboard",
         "prebid/prebidjs-releaser",
         "prebid/automation-testing",
+        "prebid/pbs-review-tooling",
     ]
     result, out = _public(tmp_path, *skip)
     assert (result.returncode, result.stderr) == (0, "")
@@ -192,8 +194,9 @@ def test_the_workflow_syncs_tracking_toml_without_exactly_the_private_repositori
     written = load_tracking_config(out)
     assert written.full_names == expected
     assert written.model_copy(update={"repositories": packaged.repositories}) == packaged
-    # Every skipped name is configured, so exactly three fewer are synced than tracked.
-    assert len(packaged.full_names) - len(expected) == len(skip) == 3
+    # Every skipped name is configured, so exactly five fewer are synced than tracked: 26 of 31.
+    assert len(packaged.full_names) - len(expected) == len(skip) == 5
+    assert (len(packaged.full_names), len(expected)) == (31, 26)
 
 
 # assets -----------------------------------------------------------------------------------------

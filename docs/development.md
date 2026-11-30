@@ -304,7 +304,7 @@ The `report` job is red when a run that was due exited 2, held the dashboard's c
 published nothing; the `check` step lists why a copy was held.
 
 When the dashboard's copy is held, the `check` step's `dashboard copy held:` lines name each
-repository and its outcome. Every repository the sync covers can hold it, the 9 the dashboard
+repository and its outcome. Every repository the sync covers can hold it, the 10 the dashboard
 does not show included, and the dashboard warns once its data is 8 hours old.
 
 - A failed item (`complete, with failed items`) is retried by the next run. If it fails the same
@@ -329,7 +329,7 @@ snapshot must be replaced):
 4. Run by hand, or set `SYNC_ENABLED=true` with `SYNC_INTERVAL_HOURS=1`, until a run publishes the
    copy (about 5 to 7 runs at the workflow token's budget). Check the first published state's
    `author_association` before the second run.
-5. Set `SYNC_ENABLED=true` (if it is not), `SYNC_INTERVAL_HOURS` back to 2, and remove
+5. Set `SYNC_ENABLED=true` (if it is not), `SYNC_INTERVAL_HOURS` back to 4 (D42), and remove
    `DASHBOARD_SKIP_ACTIVITY_DOWNLOAD` if step 2 set it: a stopped schedule turns nothing red.
 
 ```bash
@@ -340,7 +340,7 @@ uv run python scripts/scheduled_sync.py snapshot rebuild/activity.db "rebuild/ou
 To run a step of the workflow locally:
 
 ```bash
-uv run python scripts/scheduled_sync.py public-config --skip prebid/prebid-agent-skills prebid/prebidjs-releaser prebid/automation-testing --out tracking.public.toml
+uv run python scripts/scheduled_sync.py public-config --skip prebid/prebid-agent-skills prebid/repo-activity-dashboard prebid/prebidjs-releaser prebid/automation-testing prebid/pbs-review-tooling --out tracking.public.toml
 # check takes every repository the run synced, as public-config printed them:
 uv run python scripts/scheduled_sync.py check work/activity.db --after-run 1 --sync-exit 0 --dashboard-version 2 $(printf -- '--repo %s ' prebid/go-gdpr prebid/openrtb)
 mkdir -p out && uv run python scripts/scheduled_sync.py snapshot work/activity.db out/state-20261108T141700Z.db.gz

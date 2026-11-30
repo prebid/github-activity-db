@@ -177,3 +177,13 @@ group = "Tools"
 owner = "prebid"
 name = "automation-testing"
 group = "Tools"
+
+[[repositories]]
+owner = "prebid"
+name = "pbs-review-tooling"
+group = "Agentic"
+
+[[repositories]]
+owner = "prebid"
+name = "pbs-review-records"
+group = "Agentic"

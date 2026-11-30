@@ -48,8 +48,8 @@ env:
   # The schema version the dashboard reads (db/schema.py SCHEMA_VERSION); its copy is named after it.
   DASHBOARD_VERSION: "2"
   # D41 Phase 1: the workflow's own token reads public repositories only, so the sync runs on a
-  # copy of tracking.toml without these.
-  SKIP: prebid/prebid-agent-skills prebid/prebidjs-releaser prebid/automation-testing
+  # copy of tracking.toml without the five private ones (D42).
+  SKIP: prebid/prebid-agent-skills prebid/repo-activity-dashboard prebid/prebidjs-releaser prebid/automation-testing prebid/pbs-review-tooling
   # alembic/env.py refuses any file named github_activity.db (D26).
   DATABASE_URL: sqlite+aiosqlite:///./work/activity.db
 
