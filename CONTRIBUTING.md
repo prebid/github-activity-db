@@ -139,7 +139,7 @@ result = something()  # type: ignore
 ```python
 # Modules: lowercase_with_underscores
 rate_limits.py
-check_frozen_db.py
+check_junit.py
 
 # Classes: PascalCase
 class GitHubSource:

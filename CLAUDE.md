@@ -12,7 +12,7 @@ changing the schema, sync, or CI, and update its step status table when a step l
 uv sync --frozen --extra dev  # dev tools are an optional extra; plain `uv sync` removes them
 uv run pre-commit install
 cp .env.example .env  # Add GITHUB_TOKEN
-uv run alembic upgrade head  # builds github_activity.local.db; refuses the tracked github_activity.db
+uv run alembic upgrade head  # builds github_activity.local.db, the default DATABASE_URL (git-ignored)
 
 # CLI (the github, sync, and verify commands need GITHUB_TOKEN="$(gh auth token)";
 # `verify --stored-only` needs none)
@@ -136,7 +136,8 @@ model in source, and `scripts/check_junit.py --same-as` compares two runs of the
 the rest of `verify` (Step 3b-2b-2: the timeline lookup, 5.4's reads for each repository, an
 accepted failure's error class and cause, the report's remaining fields, and the live
 acceptance; `verify --db-only` is Step 6a), and the private repositories in the scheduled sync
-(D41 Phase 2). The tracked `github_activity.db` stays frozen at the first schema (D26).
+(D41 Phase 2). No database is tracked in git: `github_activity.db`, the first-schema file of
+2026-10-15, left it on 2026-12-01 with its guards and stays in git history (D46).
 
 **Planned in the redesign plan:** D37 in the sync (Step 3b-2a-3), the REST sampler (Step
 3b-2b-1), and the rest of verify (Step 3b-2b-2); GitHub Issues, closing-issue links, and
@@ -203,7 +204,10 @@ The only package that imports githubkit, and it imports neither SQLAlchemy nor `
 - Databases are built only by `alembic upgrade head`; tests copy one session template
   (`tests/conftest.py`), and `metadata.create_all` appears only in the schema comparison test
 - `alembic/env.py` runs an upgrade as one transaction with foreign keys off and checked, and
-  refuses offline mode and the tracked `github_activity.db`; `downgrade()` raises
+  refuses offline mode; `downgrade()` raises
+- No database file is in git (D26, D46): `.gitignore` ignores every `*.db` without exception,
+  the working database is `github_activity.local.db`, and the scheduled sync publishes on
+  release `db`
 - A migration changes `db/models.py`, `MIGRATION_REVISIONS` in `db/schema.py`,
   `docs/data-dictionary.md`, and `tests/schema_versions.json` together ("Writing a migration"
   in docs/database.md)
@@ -214,7 +218,7 @@ The only package that imports githubkit, and it imports neither SQLAlchemy nor `
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `GITHUB_TOKEN` | For `github` commands | - | GitHub token, for example `GITHUB_TOKEN="$(gh auth token)"` |
-| `DATABASE_URL` | No | `sqlite+aiosqlite:///./github_activity.local.db` | Database connection; never the tracked `github_activity.db` (D26) |
+| `DATABASE_URL` | No | `sqlite+aiosqlite:///./github_activity.local.db` | Database connection; a git-ignored file, since no database is committed (D26, D46) |
 | `LOG_LEVEL` | No | `INFO` | Logging level |
 | `ENVIRONMENT` | No | `development` | App environment |
 | `TRACKING_CONFIG_PATH` | No | packaged `tracking.toml` | Tracked repositories file to read instead |
@@ -263,10 +267,7 @@ Pre-commit (run locally and by CI) fails on:
 - a blanket `# noqa` without rule codes (ruff `PGH004`)
 - new module-level type aliases to `Any` (`SomeName = Any`, `type SomeName = Any`, unions and
   `Optional`/`Annotated` forms; `scripts/check_any_aliases.py`); use TYPE_CHECKING instead
-- files over 1000 KB anywhere in the repository (`github_activity.db` exempt while tracked)
-- `github_activity.db` in WAL mode (`scripts/check_db_journal.py`; redesign plan D20)
-- `github_activity.db` content other than its pinned SHA-256 (`scripts/check_frozen_db.py`; D26),
-  or a committed `-journal`, `-wal`, or `-shm` file beside it
+- files over 1000 KB anywhere in the repository, with no exemption (redesign plan D46)
 - loguru calls with `%`-style placeholders (`scripts/check_log_placeholders.py`)
 
 `scripts/count_suppressions.py` counts comment tokens and decorators in `.py` and `.pyi` files,

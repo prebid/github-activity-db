@@ -266,12 +266,12 @@ uv run alembic revision --autogenerate -m "description"
 uv run alembic history
 ```
 
-Migrations are never downgraded (`downgrade()` raises), and `alembic upgrade` refuses the
-tracked `github_activity.db` ([database.md](database.md)). Every `alembic` command that connects,
-`current` and `check` included, takes the database's write lock, so it waits up to 5 seconds
-while another connection, such as a running sync, holds the file, and then fails with "database
-is locked". Each one also checks the file's foreign keys before it commits, so a file holding a
-violation fails every command until it is repaired or rebuilt.
+Migrations are never downgraded (`downgrade()` raises; [database.md](database.md)). Every
+`alembic` command that connects, `current` and `check` included, takes the database's write
+lock, so it waits up to 5 seconds while another connection, such as a running sync, holds the
+file, and then fails with "database is locked". Each one also checks the file's foreign keys
+before it commits, so a file holding a violation fails every command until it is repaired or
+rebuilt.
 
 ## Pre-commit Hooks
 
@@ -295,16 +295,13 @@ uv run pre-commit run mypy --all-files
 | `trailing-whitespace` | Remove trailing whitespace |
 | `end-of-file-fixer` | Ensure newline at end of files |
 | `check-yaml` / `check-toml` | Validate config files |
-| `check-added-large-files` | Block files >1MB |
+| `check-added-large-files` | Block files >1MB, with no exemption |
 | `check-merge-conflict` | Block merge conflict markers |
 | `detect-private-key` | Block private keys |
 | `ruff-check` | Linting with auto-fix (ruff from `uv.lock`) |
 | `ruff-format` | Code formatting (ruff from `uv.lock`) |
 | `mypy` | Type checking of src/, tests/, and scripts/ (mypy from `uv.lock`) |
 | `suppression-caps` | Fail above 5 `type: ignore` or 3 `noqa` comments in src/ (`scripts/count_suppressions.py`) |
-| `tracked-db-rollback-journal` | `github_activity.db` stays in rollback-journal mode (`scripts/check_db_journal.py`, D20) |
-| `tracked-db-frozen` | `github_activity.db` keeps its pinned pre-Step-3 content (`scripts/check_frozen_db.py`, D26) |
-| `tracked-db-no-sidecar` | No journal, WAL, or shared-memory file of `github_activity.db` is committed |
 | `prevent-any-aliases` | Block `TypeName = Any` patterns |
 | `log-placeholders` | loguru messages use `{}` placeholders, not `%` (`scripts/check_log_placeholders.py`) |
 
@@ -562,7 +559,7 @@ alembic/
 
 tests/
 ├── conftest.py          # Session template database built by `alembic upgrade head`
-├── db/                  # Migrations, schema comparison, views, timestamp type, tracked file
+├── db/                  # Migrations, schema comparison, views, timestamp type
 ├── source/              # Source layer against recorded GitHub responses
 ├── sync/                # Planner, deletions, and writer over seeded databases; the engine and verify over the scenario model
 ├── fixtures/history/    # Repository files as earlier commits hold them
@@ -570,7 +567,7 @@ tests/
 ├── data_dictionary.py   # Reader for docs/data-dictionary.md
 ├── query_versions.json  # Hydration-version lock
 ├── schema_versions.json # Schema-version lock
-└── test_*.py            # CLI, settings, logging, scripts, and quality gates
+└── test_*.py            # CLI, settings, logging, scripts, `.gitignore`, and quality gates
 ```
 
 ## Adding New Features
@@ -637,8 +634,7 @@ tables `db/models.py` defines.
 
 This can happen with concurrent access. Create engines with `build_engine` from
 `github_activity_db.db.engine`, which uses `NullPool` and sets a 30 s busy timeout and foreign keys
-on every connection. It does not set the journal mode (redesign plan D20); `scripts/check_db_journal.py`
-checks the tracked file:
+on every connection. It does not set the journal mode (redesign plan D20):
 ```python
 engine = build_engine(url)
 ```
