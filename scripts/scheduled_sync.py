@@ -28,6 +28,21 @@ exits 1 with its reason on stderr when it refuses.
   ``integrity_check``, ``foreign_key_check``, the source's ``user_version`` and row counts), then
   gzipped to ``OUT`` (``*.db.gz``) with a fixed header time; it prints what each check read: the
   header's journal bytes, ``integrity_check``'s answer, and how many foreign keys it checked.
+- ``verify-record``: the record of the full verify (D44), from GitHub's lists of the repository's
+  workflow artifacts named ``verified`` (``--passed``) and ``verify-failed`` (``--failed``), each
+  one page or every page as ``gh api --paginate --slurp`` gives them. It prints the time of the
+  newest artifact of each name that is not expired and comes from a run on this repository's
+  ``main`` (a pull request from a fork's ``main`` has that head branch too, and is passed over),
+  by ``created_at`` and whatever order GitHub lists them in, empty for none, and how many of each
+  it counted. An answer it cannot read that way is refused, and the workflow then takes the full
+  verify as due.
+- ``verify-due``: whether the full verify is due at ``--now``, the run's start: no passed one is
+  on record; a failed one is on record after the last passed one; the last passed one is 28 hours
+  old or more; or it is 20 hours old or more and ``--now`` is in the night window, the
+  ``--night-hours`` hours from ``--night-start-hour`` UTC, which may pass midnight.
+  ``--last-passed`` and ``--last-failed`` are empty for none. A record dated after ``--now`` makes
+  it due, never skipped until then. It prints ``verify=true`` or ``verify=false`` and the rule
+  that decided as ``reason``.
 
 Usage:
     python scripts/scheduled_sync.py public-config --out TOML [--config TOML] \\
@@ -38,6 +53,9 @@ Usage:
     python scripts/scheduled_sync.py check DATABASE --after-run N --sync-exit C \\
         --dashboard-version V --repo OWNER/NAME [--repo ...]
     python scripts/scheduled_sync.py snapshot DATABASE OUT.db.gz
+    python scripts/scheduled_sync.py verify-record --passed ARTIFACTS_JSON --failed ARTIFACTS_JSON
+    python scripts/scheduled_sync.py verify-due --last-passed TIME --last-failed TIME --now TIME \\
+        --night-start-hour H --night-hours N
 
 TIME is UTC in the form 2026-11-08T14:17:00Z.
 """
@@ -78,6 +96,14 @@ COUNTS = {
     "github_users": "SELECT count(*) FROM github_users",
     "sync_runs": "SELECT count(*) FROM sync_runs",
 }
+# The record of the full verify (D44): workflow artifacts of these names, from runs on this branch.
+VERIFIED = "verified"
+VERIFY_FAILED = "verify-failed"
+RECORD_BRANCH = "main"
+# The full verify is due this many hours after the last one that passed: the first when the run
+# starts in the night window, the second at any hour.
+VERIFY_AT_NIGHT_AFTER_HOURS = 20
+VERIFY_AT_ANY_HOUR_AFTER_HOURS = 28
 
 
 class Refusal(Exception):
@@ -207,6 +233,112 @@ def is_due(interval_hours: str, last: datetime, now: datetime) -> bool:
             f"({now.strftime(TIME)}): no run would be due until then"
         )
     return now - last >= timedelta(hours=int(interval_hours)) - TOLERANCE
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyRecord:
+    """The newest artifact of one name that counts as a record, and how many count."""
+
+    newest: datetime | None
+    counted: int
+
+
+def verify_record(answer: object, name: str) -> VerifyRecord:
+    """The record ``name`` holds in GitHub's list of a repository's artifacts: those of that name
+    that are not expired and come from a run on this repository's ``RECORD_BRANCH``. ``answer``
+    is one page, or a list of every page; the newest is picked by ``created_at``, not by its
+    place in the list."""
+    pages = answer if isinstance(answer, list) else [answer]
+    if not pages:
+        raise Refusal("the artifacts response holds no page")
+    times: list[datetime] = []
+    for page in pages:
+        artifacts = page.get("artifacts") if isinstance(page, dict) else None
+        if not isinstance(artifacts, list):
+            raise Refusal("the artifacts response has no artifacts list")
+        for artifact in artifacts:
+            found = artifact.get("name") if isinstance(artifact, dict) else None
+            if not isinstance(found, str):
+                raise Refusal("the artifacts response lists an artifact without a name")
+            if found != name:
+                continue
+            expired, run = artifact.get("expired"), artifact.get("workflow_run")
+            if not isinstance(expired, bool) or not (run is None or isinstance(run, dict)):
+                raise Refusal(
+                    f"a {name} artifact does not say whether it expired or which run made it"
+                )
+            if expired or run is None or run.get("head_branch") != RECORD_BRANCH:
+                continue
+            # A pull request from a fork's own `main` has this head branch too, and its workflow
+            # can upload an artifact of any name: its run's head repository is the fork.
+            base, head = run.get("repository_id"), run.get("head_repository_id")
+            if not isinstance(base, int) or not isinstance(head, int):
+                raise Refusal(f"a {name} artifact does not say which repository its run is from")
+            if head != base:
+                continue
+            created = artifact.get("created_at")
+            try:
+                times.append(datetime.strptime(str(created), TIME).replace(tzinfo=UTC))
+            except ValueError:
+                raise Refusal(
+                    f"a {name} artifact's created_at is not UTC like 2026-11-08T14:17:00Z: "
+                    f"{created!r}"
+                ) from None
+    return VerifyRecord(max(times, default=None), len(times))
+
+
+def parse_recorded_time(value: str, option: str) -> datetime | None:
+    """A time of the record; the empty value is no record."""
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value, TIME).replace(tzinfo=UTC)
+    except ValueError:
+        raise Refusal(
+            f"{option} must be empty or UTC like 2026-11-08T14:17:00Z, not {value!r}"
+        ) from None
+
+
+def _whole(value: str, option: str, low: int, high: int) -> int:
+    if not re.fullmatch(r"[0-9]{1,2}", value) or not low <= int(value) <= high:
+        raise Refusal(f"{option} must be a whole number from {low} to {high}, not {value!r}")
+    return int(value)
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyDue:
+    due: bool
+    # The rule that decided, as one word a log and a test can read.
+    reason: str
+
+
+def is_verify_due(
+    last_passed: datetime | None,
+    last_failed: datetime | None,
+    now: datetime,
+    night_start_hour: str,
+    night_hours: str,
+) -> VerifyDue:
+    """Whether the full verify is due at ``now``, the run's start (D44). The night window is the
+    ``night_hours`` hours from ``night_start_hour`` UTC, its end excluded; it may pass midnight."""
+    start = _whole(night_start_hour, "--night-start-hour", 0, 23)
+    hours = _whole(night_hours, "--night-hours", 1, 24)
+    if last_passed is None:
+        return VerifyDue(True, "no_passed_record")
+    if last_passed > now or (last_failed is not None and last_failed > now):
+        # A record from after the run's start cannot be aged; the verify is not put off until then.
+        return VerifyDue(True, "record_after_now")
+    if last_failed is not None and last_failed > last_passed:
+        return VerifyDue(True, "failed_since_passed")
+    age = now - last_passed
+    if age >= timedelta(hours=VERIFY_AT_ANY_HOUR_AFTER_HOURS):
+        return VerifyDue(True, f"{VERIFY_AT_ANY_HOUR_AFTER_HOURS}_hours_since_passed")
+    if age < timedelta(hours=VERIFY_AT_NIGHT_AFTER_HOURS):
+        return VerifyDue(False, f"under_{VERIFY_AT_NIGHT_AFTER_HOURS}_hours_since_passed")
+    into_window = (now.hour * 60 + now.minute - start * 60) % (24 * 60)
+    if into_window < hours * 60:
+        return VerifyDue(True, f"{VERIFY_AT_NIGHT_AFTER_HOURS}_hours_since_passed_at_night")
+    return VerifyDue(False, "outside_the_night_window")
 
 
 def open_read_only(database: Path) -> sqlite3.Connection:
@@ -403,7 +535,28 @@ def _parser() -> argparse.ArgumentParser:
     snapshot = commands.add_parser("snapshot")
     snapshot.add_argument("database", type=Path)
     snapshot.add_argument("out", type=Path)
+    record = commands.add_parser("verify-record")
+    record.add_argument("--passed", type=Path, required=True)
+    record.add_argument("--failed", type=Path, required=True)
+    verify_due = commands.add_parser("verify-due")
+    verify_due.add_argument("--last-passed", required=True)
+    verify_due.add_argument("--last-failed", required=True)
+    verify_due.add_argument("--now", required=True)
+    verify_due.add_argument("--night-start-hour", required=True)
+    verify_due.add_argument("--night-hours", required=True)
     return parser
+
+
+def _read_json(path: Path, what: str) -> object:
+    try:
+        answer: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise Refusal(f"cannot read {what}: {e}") from None
+    return answer
+
+
+def _recorded(at: datetime | None) -> str:
+    return "" if at is None else at.strftime(TIME)
 
 
 def run(args: argparse.Namespace) -> list[str]:
@@ -412,11 +565,7 @@ def run(args: argparse.Namespace) -> list[str]:
         kept = public_config(args.config, args.skip, args.out)
         return [f"config={args.out}", f"repos={' '.join(kept)}"]
     if args.command == "assets":
-        try:
-            release = json.loads(args.release.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as e:
-            raise Refusal(f"cannot read the release response: {e}") from None
-        found = release_assets(release)
+        found = release_assets(_read_json(args.release, "the release response"))
         return [f"latest_state={found.latest}", f"latest_state_at={found.latest_at.strftime(TIME)}"]
     if args.command == "due":
         due = is_due(
@@ -435,6 +584,28 @@ def run(args: argparse.Namespace) -> list[str]:
             f"run_id={verdict.run_id}",
             f"publish_dashboard={'true' if verdict.publish_dashboard else 'false'}",
         ]
+    if args.command == "verify-record":
+        passed = verify_record(
+            _read_json(args.passed, f"the {VERIFIED} artifacts response"), VERIFIED
+        )
+        failed = verify_record(
+            _read_json(args.failed, f"the {VERIFY_FAILED} artifacts response"), VERIFY_FAILED
+        )
+        return [
+            f"last_passed={_recorded(passed.newest)}",
+            f"last_failed={_recorded(failed.newest)}",
+            f"passed_records={passed.counted}",
+            f"failed_records={failed.counted}",
+        ]
+    if args.command == "verify-due":
+        decided = is_verify_due(
+            parse_recorded_time(args.last_passed, "--last-passed"),
+            parse_recorded_time(args.last_failed, "--last-failed"),
+            parse_time(args.now, "--now"),
+            args.night_start_hour,
+            args.night_hours,
+        )
+        return [f"verify={'true' if decided.due else 'false'}", f"reason={decided.reason}"]
     found_snapshot = write_snapshot(args.database, args.out)
     return [
         f"sha256={found_snapshot.sha256}",

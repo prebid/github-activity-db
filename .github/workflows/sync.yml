@@ -1,9 +1,10 @@
 # The scheduled sync (redesign plan D41). Every SYNC_INTERVAL_HOURS (repository variable, default
 # 2) it syncs the tracked public repositories into the newest state snapshot on release `db` and
 # saves the closed run as a new state snapshot, the newest KEEP_STATES kept. When every synced
-# repository succeeded, no other tracked repository is stored, and the file's schema version is
-# the dashboard's, it also replaces the dashboard's copy, `dashboard-v<version>.db.gz`, and starts
-# an Amplify build.
+# repository succeeded, no other tracked repository is stored, the file's schema version is the
+# dashboard's, and verify passed, it also replaces the dashboard's copy,
+# `dashboard-v<version>.db.gz`, and starts an Amplify build. Verify (D44) is the stored checks on
+# every run, and the full `ghactivity verify`, which indexes every repository again, once a day.
 # Scheduled runs do nothing until the repository variable SYNC_ENABLED is `true`; a manual run
 # always syncs, and publishes only from main.
 name: sync
@@ -52,19 +53,30 @@ env:
   SKIP: prebid/prebid-agent-skills prebid/repo-activity-dashboard prebid/prebidjs-releaser prebid/automation-testing prebid/pbs-review-tooling
   # alembic/env.py refuses any file named github_activity.db (D26).
   DATABASE_URL: sqlite+aiosqlite:///./work/activity.db
+  # D44: the full verify runs once a day, in a run that starts in the night window, the
+  # VERIFY_NIGHT_HOURS hours from VERIFY_NIGHT_START_HOUR UTC (02:00 up to 06:00). These are the
+  # four hours with the least pull request activity in the tracked repositories: 8.4% of the
+  # events of the 90 days to 2026-11-30 (pull requests opened, reviews, comments, and commits by
+  # hour, in the maintainer's database), where an even spread would be 16.7%.
+  VERIFY_NIGHT_START_HOUR: "2"
+  VERIFY_NIGHT_HOURS: "4"
 
 jobs:
   sync:
     name: sync and save
     runs-on: ubuntu-24.04
-    # --max-minutes 50, plus setup, the download, the migration, and the snapshot.
+    # The sync's --max-minutes 50 and the full verify's 15, plus setup, the download, the
+    # migration, the stored checks, and the snapshot.
     timeout-minutes: 80
     permissions:
       contents: read
+      # The record of the last full verify is workflow artifacts (D44).
+      actions: read
     outputs:
       due: ${{ steps.due.outputs.due }}
       sync_exit: ${{ steps.sync.outputs.sync_exit }}
-      publish_dashboard: ${{ steps.check.outputs.publish_dashboard }}
+      publish_dashboard: ${{ steps.gate.outputs.publish_dashboard }}
+      held_by: ${{ steps.gate.outputs.held_by }}
       saved: ${{ steps.save.outputs.saved }}
       state: ${{ steps.save.outputs.state }}
     steps:
@@ -177,6 +189,139 @@ jobs:
           uv run --no-sync python scripts/scheduled_sync.py check work/activity.db \
             --after-run "$AFTER" --sync-exit "$CODE" --dashboard-version "$DASHBOARD_VERSION" \
             "${args[@]}" | tee -a "$GITHUB_OUTPUT"
+      # Verify (D44). A check that fails holds the dashboard copy and never fails its step: the
+      # state snapshot is saved and published whatever verify finds, and the report job makes
+      # the run red. Each step says in words whether it passed, so no `if:` compares an exit
+      # code: an empty output compares equal to 0 (gap 107).
+      - name: Stored checks
+        id: stored
+        if: steps.due.outputs.due == 'true' && inputs.dry_run != true
+        # The head check, the lock check, and the child-count checks: no request and no token.
+        run: |
+          set +e
+          uv run --no-sync ghactivity verify --stored-only --report "$RUNNER_TEMP/verify-stored.json"
+          code=$?
+          set -e
+          if [ "$code" = 0 ]; then
+            echo "stored_passed=true" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "stored_passed=false" | tee -a "$GITHUB_OUTPUT"
+            echo "::error::the stored checks (ghactivity verify --stored-only) exited $code; the dashboard copy is held"
+          fi
+      # The full verify, when the run would otherwise replace the dashboard copy and it is due.
+      - name: Last full verify on record
+        id: record
+        if: steps.check.outputs.publish_dashboard == 'true' && steps.stored.outputs.stored_passed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # The record is the reports of earlier runs, kept as workflow artifacts: `verified` for
+        # a full verify that passed and `verify-failed` for one that failed. A record that cannot
+        # be read is no record, so the full verify is due.
+        run: |
+          read_record() {
+            local name
+            for name in verified verify-failed; do
+              gh api --paginate --slurp \
+                "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=100" \
+                > "$RUNNER_TEMP/artifacts-$name.json" || return 1
+            done
+            uv run --no-sync python scripts/scheduled_sync.py verify-record \
+              --passed "$RUNNER_TEMP/artifacts-verified.json" \
+              --failed "$RUNNER_TEMP/artifacts-verify-failed.json"
+          }
+          if record=$(read_record); then
+            echo "$record" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "::warning::the record of the last full verify could not be read; the full verify is due"
+            printf 'last_passed=\nlast_failed=\n' | tee -a "$GITHUB_OUTPUT"
+          fi
+      - name: Is the full verify due
+        id: verify_due
+        if: steps.check.outputs.publish_dashboard == 'true' && steps.stored.outputs.stored_passed == 'true'
+        env:
+          STARTED: ${{ steps.start.outputs.at }}
+          PASSED: ${{ steps.record.outputs.last_passed }}
+          FAILED: ${{ steps.record.outputs.last_failed }}
+        # Decided at the run's start, so a run that starts in the night window verifies however
+        # long its sync took.
+        run: |
+          if ! [[ "$STARTED" =~ ^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$ ]]; then
+            echo "::error::the run start '$STARTED' is not a UTC time"; exit 1
+          fi
+          m=("${BASH_REMATCH[@]}")
+          uv run --no-sync python scripts/scheduled_sync.py verify-due \
+            --last-passed "$PASSED" --last-failed "$FAILED" \
+            --now "${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z" \
+            --night-start-hour "$VERIFY_NIGHT_START_HOUR" --night-hours "$VERIFY_NIGHT_HOURS" \
+            | tee -a "$GITHUB_OUTPUT"
+      - name: Verify
+        id: verify
+        if: steps.verify_due.outputs.verify == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TRACKING_CONFIG_PATH: ${{ steps.repos.outputs.config }}
+        # Without --exact: after the check step every repository is complete, and "removed since
+        # sync" is a legitimate answer, which --exact would fail.
+        run: |
+          mkdir -p verify
+          set +e
+          uv run --no-sync ghactivity verify --max-minutes 15 --report verify/verify.json
+          code=$?
+          set -e
+          if [ "$code" = 0 ]; then
+            echo "verify_passed=true" | tee -a "$GITHUB_OUTPUT"
+          else
+            # A verify that never starts writes no report, and the record of a failure is a file.
+            if [ ! -s verify/verify.json ]; then
+              echo "ghactivity verify exited $code and wrote no report; see the Verify step's log" \
+                > verify/no-report.txt
+            fi
+            echo "verify_passed=false" | tee -a "$GITHUB_OUTPUT"
+            echo "::error::ghactivity verify exited $code; the dashboard copy is held"
+          fi
+      # The record a later run reads: one artifact for each full verify, named for its result.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.verify.outputs.verify_passed == 'true'
+        with:
+          name: verified
+          path: verify/
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.verify.outputs.verify_passed == 'false'
+        with:
+          name: verify-failed
+          path: verify/
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+      - name: Hold or replace the dashboard copy
+        id: gate
+        if: steps.due.outputs.due == 'true' && inputs.dry_run != true
+        env:
+          CHECK: ${{ steps.check.outputs.publish_dashboard }}
+          STORED: ${{ steps.stored.outputs.stored_passed }}
+          DUE: ${{ steps.verify_due.outputs.verify }}
+          VERIFY: ${{ steps.verify.outputs.verify_passed }}
+        # Each gate must say that it passed: a value that is missing holds the copy. The full
+        # verify lets the copy through when it was not due, or was due and passed.
+        run: |
+          held=()
+          if [ "$CHECK" != true ]; then held+=(check); fi
+          if [ "$STORED" != true ]; then held+=(stored); fi
+          if [ "${#held[@]}" = 0 ]; then
+            case "$DUE:$VERIFY" in
+              false: | true:true) ;;
+              *) held+=(verify) ;;
+            esac
+          fi
+          echo "held_by=${held[*]}" | tee -a "$GITHUB_OUTPUT"
+          if [ "${#held[@]}" = 0 ]; then
+            echo "publish_dashboard=true" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "publish_dashboard=false" | tee -a "$GITHUB_OUTPUT"
+          fi
       - name: Snapshot
         id: save
         if: steps.due.outputs.due == 'true' && inputs.dry_run != true
@@ -357,6 +502,7 @@ jobs:
           DUE: ${{ needs.sync.outputs.due }}
           CODE: ${{ needs.sync.outputs.sync_exit }}
           DASHBOARD: ${{ needs.sync.outputs.publish_dashboard }}
+          HELD: ${{ needs.sync.outputs.held_by }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
@@ -368,7 +514,25 @@ jobs:
           fi
           [ "$GITHUB_REF" = refs/heads/main ] || fail "a run publishes only from main"
           [ "$PUBLISH" = success ] || fail "the publish job did not succeed ($PUBLISH)"
-          copy=held; [ "$DASHBOARD" = true ] && copy=replaced
+          # The gates that held the copy, as the sync job names them (D44); without a name, the
+          # check step.
+          read -r -a gates <<< "${HELD:-check}"
+          see=
+          for gate in "${gates[@]}"; do
+            case "$gate" in
+              check) step="the check step" ;;
+              stored) step="the stored checks step" ;;
+              verify) step="the verify step" ;;
+              *) step="the sync job" ;;
+            esac
+            see="${see:+$see and }$step"
+          done
+          copy=replaced
+          if [ "$DASHBOARD" != true ]; then
+            copy=held
+            # A hold by the stored checks or by verify is named beside the sync's exit code.
+            if [ "$see" != "the check step" ]; then copy="held: see $see"; fi
+          fi
           [ "$CODE" = 0 ] || fail "the sync exited ${CODE:-nothing}; its state was saved and the dashboard copy $copy"
-          [ "$DASHBOARD" = true ] || fail "the dashboard copy was held: see the check step"
+          [ "$DASHBOARD" = true ] || fail "the dashboard copy was held: see $see"
           echo "synced, saved, and published"
