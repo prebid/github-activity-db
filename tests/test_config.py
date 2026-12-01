@@ -9,7 +9,7 @@ import pytest
 from github_activity_db.config import Settings, get_settings
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-# The git-ignored local file, never the tracked github_activity.db (D26).
+# The git-ignored local file: no database is committed (D26, D46).
 LOCAL_DATABASE_URL = "sqlite+aiosqlite:///./github_activity.local.db"
 
 
@@ -129,7 +129,7 @@ class TestSettings:
 
 class TestDocumentedDatabaseUrl:
     """The field's default DATABASE_URL, and the one a .env copied from .env.example gives, name
-    the local file, never the tracked one (D26)."""
+    the git-ignored local file (D26, D46)."""
 
     def test_the_field_default_is_the_local_database(self) -> None:
         assert Settings.model_fields["database_url"].default == LOCAL_DATABASE_URL

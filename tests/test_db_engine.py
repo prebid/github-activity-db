@@ -69,7 +69,8 @@ class TestSqliteConnectionSettings:
 
         assert foreign_keys == 1
         assert busy_timeout == SQLITE_BUSY_TIMEOUT_MS
-        # Rollback journal while github_activity.db is tracked in git (see _apply_sqlite_pragmas).
+        # Rollback journal, SQLite's default: the listener sets no journal mode (D20; see
+        # _apply_sqlite_pragmas).
         assert journal_mode == "delete"
 
     def test_busy_timeout_differs_from_the_driver_default(self, tmp_path: Path) -> None:

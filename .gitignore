@@ -95,7 +95,8 @@ site/
 .env.local
 .env.*.local
 
-# SQLite database files
+# SQLite database files. None is committed, github_activity.db included, which left git on
+# 2026-12-01 (docs/redesign-plan.md D46).
 *.db
 *.sqlite
 *.sqlite3
@@ -106,10 +107,6 @@ site/
 *.sqlite*-journal
 *.sqlite*-wal
 *.sqlite*-shm
-
-# Exception: the tracked database at the repository root only, frozen until Step 6c of
-# docs/redesign-plan.md (D26). The local database, github_activity.local.db, stays ignored.
-!/github_activity.db
 
 # Alembic
 alembic/versions/*.pyc

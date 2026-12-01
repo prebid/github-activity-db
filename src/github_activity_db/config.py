@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     # Database
     # --------------------------------------------------------------------------
     database_url: str = Field(
-        # Not the tracked github_activity.db, which stays frozen until Step 6c (D26).
+        # A git-ignored file: no database is committed (redesign plan D26, D46).
         default="sqlite+aiosqlite:///./github_activity.local.db",
         description="Async SQLite database connection string",
     )

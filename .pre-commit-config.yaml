@@ -17,11 +17,9 @@ repos:
       - id: check-yaml
       - id: check-toml
       # --enforce-all checks every file, not only newly added ones, so the hook also works
-      # in CI (`pre-commit run --all-files`). github_activity.db stays exempt while it is
-      # tracked in git (redesign plan Step 6 moves it out).
+      # in CI (`pre-commit run --all-files`). No file is exempt (redesign plan D46).
       - id: check-added-large-files
         args: ["--maxkb=1000", "--enforce-all"]
-        exclude: ^github_activity\.db$
       - id: check-merge-conflict
       - id: detect-private-key
 
@@ -61,29 +59,6 @@ repos:
         pass_filenames: false
         always_run: true
         verbose: true
-
-      - id: tracked-db-rollback-journal
-        name: github_activity.db in rollback-journal mode (D20)
-        entry: uv run --no-sync python scripts/check_db_journal.py
-        language: system
-        files: ^github_activity\.db$
-
-      - id: tracked-db-frozen
-        name: github_activity.db keeps its pinned pre-Step-3 content (D26)
-        entry: uv run --no-sync python scripts/check_frozen_db.py
-        language: system
-        files: ^github_activity\.db$
-
-      # A journal or WAL file beside the database changes what SQLite reads from it, past the
-      # pinned digest, the next time the database is opened, and a shared-memory file is the
-      # WAL's index; a case-insensitive file system finds each under any letter case. `types: []` drops the
-      # default `[file]`, which a symlink does not have, so the name alone decides.
-      - id: tracked-db-no-sidecar
-        name: no journal, WAL, or shared-memory file of github_activity.db in git (D20, D26)
-        entry: remove it from git; SQLite would apply it to github_activity.db on the next open
-        language: fail
-        files: (?i)^github_activity\.db-(journal|wal|shm)$
-        types: []
 
       - id: prevent-any-aliases
         name: Prevent new Any type aliases
