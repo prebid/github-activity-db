@@ -1300,7 +1300,7 @@ async def test_the_report_of_a_small_verify(world: World, tmp_path: Path) -> Non
     assert json.loads(text) == result.document()
     zero = {"parents": 3, "rows": 0, "mismatches": []}
     assert json.loads(text) == {
-        "version": 2,
+        "version": 1,
         "mode": "full",
         "exit_code": 2,
         "exact": False,
@@ -1492,7 +1492,7 @@ async def test_an_interrupt_writes_the_report_with_130_and_is_re_raised(
         False,
         "interrupted",
     )
-    assert (document["version"], document["mode"], document["graphql_points"]) == (2, "full", 1)
+    assert (document["version"], document["mode"], document["graphql_points"]) == (1, "full", 1)
 
 
 @pytest.mark.parametrize(("ready", "code"), [(False, 0), (True, 2)], ids=["exit 0", "exit 2"])
@@ -1868,7 +1868,7 @@ async def test_the_report_of_a_stored_only_verify(world: World, tmp_path: Path) 
     assert json.loads(text) == result.document()
     zero = {"parents": 2, "rows": 0, "mismatches": []}
     assert json.loads(text) == {
-        "version": 2,
+        "version": 1,
         "mode": "stored_only",
         "exit_code": 0,
         "exact": False,

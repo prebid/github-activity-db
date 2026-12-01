@@ -84,10 +84,10 @@ from github_activity_db.sync.snapshot import Snapshot, read_snapshot
 from github_activity_db.sync.writer import error_text
 from github_activity_db.tracking import TrackedRepository, TrackingConfigFile
 
-# The report's format; a change a reader must know about takes a new number. Version 2 adds
-# ``mode``: in a ``stored_only`` report the classes are empty because nothing was compared with
-# GitHub, which a reader of version 1 would take for a comparison that found nothing.
-REPORT_VERSION: Final = 2
+# The report's format; a change a reader must know about takes a new number. ``mode`` says
+# whether the classes come from a comparison: in a ``stored_only`` report they are empty
+# because nothing was compared with GitHub.
+REPORT_VERSION: Final = 1
 MODE_FULL: Final = "full"
 MODE_STORED_ONLY: Final = "stored_only"
 

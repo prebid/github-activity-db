@@ -163,7 +163,7 @@ verify reads the database, a database error, or a report path that cannot be ope
 names the database file.
 
 The summary on stdout gives each class's count and one line for each repository that is not
-clean. `--report PATH` writes the same as JSON (`"version": 2`): the mode (`"mode": "full"`), the
+clean. `--report PATH` writes the same as JSON (`"version": 1`): the mode (`"mode": "full"`), the
 exit code, whether `--exact` was given, what failed (`failing`), each class's count and
 pull-request numbers by repository (a
 repository that is not synced is listed under `not_synced` even without a difference), each

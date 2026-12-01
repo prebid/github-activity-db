@@ -327,7 +327,7 @@ def test_a_clean_verify_exits_0_and_prints_its_summary(
         "GraphQL points 2, REST calls 0, 0 s",
     ]
     document = json.loads((tmp_path / "report.json").read_text())
-    assert (document["version"], document["mode"]) == (2, "full")
+    assert (document["version"], document["mode"]) == (1, "full")
     assert (document["exit_code"], document["exact"]) == (0, False)
     assert _digest(world.database) == before
 
@@ -570,7 +570,7 @@ def test_stored_only_needs_no_token_and_sends_no_request(
         "GraphQL points 0, REST calls 0, 0 s",
     ]
     document = json.loads((tmp_path / "report.json").read_text())
-    assert (document["version"], document["mode"], document["exit_code"]) == (2, "stored_only", 0)
+    assert (document["version"], document["mode"], document["exit_code"]) == (1, "stored_only", 0)
     assert document["child_counts"]["pr_comments"] == {
         "total": "pull_requests.comments_total",
         "parents": 2,
