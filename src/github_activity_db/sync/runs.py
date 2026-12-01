@@ -127,6 +127,39 @@ class Claim:
     broken: tuple[int, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class RunningRuns:
+    """The ``running`` rows as a claim at one moment finds them (plan 5.3).
+
+    ``blocking`` rows hold the lock: their ``deadline_at`` is null or less than 10 minutes past,
+    a deadline not yet reached included. ``stale`` rows, 10 or more minutes past theirs, hold
+    nothing, and a claim marks them ``aborted``.
+    """
+
+    stale: tuple[int, ...]
+    blocking: tuple[int, ...]
+
+
+async def running_runs(connection: AsyncConnection, at: datetime) -> RunningRuns:
+    """Read the ``running`` rows and split them by the claim's rule, as of ``at``. One fully
+    fetched statement; it writes nothing, so verify reads the lock with it (plan 5.4)."""
+    running = (
+        await connection.execute(
+            select(SyncRun.id, SyncRun.deadline_at)
+            .where(SyncRun.status == "running")
+            .order_by(SyncRun.id)
+        )
+    ).all()
+    stale = tuple(
+        row.id
+        for row in running
+        if row.deadline_at is not None and row.deadline_at <= at - STALE_AFTER
+    )
+    return RunningRuns(
+        stale=stale, blocking=tuple(row.id for row in running if row.id not in stale)
+    )
+
+
 async def claim_run(
     connection: AsyncConnection,
     *,
@@ -151,19 +184,8 @@ async def claim_run(
     """
     async with transaction(connection):
         await check_head_state(connection)
-        running = (
-            await connection.execute(
-                select(SyncRun.id, SyncRun.deadline_at)
-                .where(SyncRun.status == "running")
-                .order_by(SyncRun.id)
-            )
-        ).all()
-        stale = tuple(
-            row.id
-            for row in running
-            if row.deadline_at is not None and row.deadline_at <= started_at - STALE_AFTER
-        )
-        blocking = tuple(row.id for row in running if row.id not in stale)
+        running = await running_runs(connection, started_at)
+        stale, blocking = running.stale, running.blocking
         if blocking and not break_lock:
             raise ClaimRefused(blocking)
         aborted = stale + blocking
