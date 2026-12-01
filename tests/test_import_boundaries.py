@@ -207,11 +207,11 @@ def test_the_scan_finds_each_githubkit_import_in_source() -> None:
 
 def test_the_scan_finds_each_database_import_in_sync() -> None:
     """sync/ is allowed SQLAlchemy and db/: the matcher finds each statement that imports them,
-    and sync/ holds 20, so the comparison cannot pass on none."""
+    and sync/ holds 25, so the comparison cannot pass on none."""
     files = _python_files(PACKAGE / "sync")
     sites = _sites(database_imports(files, ROOT / "src"))
     assert sites == _statement_sites(files, DATABASE_STATEMENT)
-    assert len(sites) == 20
+    assert len(sites) == 25
 
 
 def test_the_scan_sees_source_importing_githubkit() -> None:
