@@ -296,7 +296,9 @@ run must see GitHub as the test left it.
 - **Verify cases**: `tests/sync/test_verify.py` syncs a `World` with the engine, changes GitHub
   through the model or the stored rows in the test's copy of the database, and checks verify's
   classes, exit code, and requests in both modes. Its `verify` helper fails a case whose database
-  file changed, so each case also shows that verify writes nothing. Each child-count check states
+  file changed, so each case also shows that verify writes nothing; with `stored_only` it gives
+  verify a source that fails the case when it is opened and fails a case that sent a request, and
+  the cases of a verify that never starts run in both modes. Each child-count check states
   the parent and child rows it compared, equal to what the model holds, and fails on that
   database with one of its rows gone. A table of synthetic index entries holds the order of the
   classes (`first_class`), with dates GitHub does not give together where only `createdAt` is at

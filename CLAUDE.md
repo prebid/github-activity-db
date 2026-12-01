@@ -14,13 +14,15 @@ uv run pre-commit install
 cp .env.example .env  # Add GITHUB_TOKEN
 uv run alembic upgrade head  # builds github_activity.local.db; refuses the tracked github_activity.db
 
-# CLI (the github, sync, and verify commands need GITHUB_TOKEN="$(gh auth token)")
+# CLI (the github, sync, and verify commands need GITHUB_TOKEN="$(gh auth token)";
+# `verify --stored-only` needs none)
 uv run ghactivity --help
 uv run ghactivity github rate-limit --all                          # Rate-limit pools
 uv run ghactivity github test --pr 13481 --repo prebid/Prebid.js   # Resolve and hydrate one PR
 uv run ghactivity sync --repo prebid/go-gdpr --dry-run             # Plan a sync, write nothing
 uv run ghactivity sync --max-minutes 30                            # Sync into DATABASE_URL
 uv run ghactivity verify --repo prebid/go-gdpr --report verify.json  # Check it against GitHub
+uv run ghactivity verify --stored-only                             # Stored totals only; no request
 
 # Checks (CI runs the same: .github/workflows/check.yml)
 uv run pre-commit run --all-files  # ruff, mypy, file checks, quality gates
@@ -116,7 +118,10 @@ model in source, and `scripts/check_junit.py --same-as` compares two runs of the
   no run, and exits 0, 2, or 1 as 5.4 says. Its limits: no timeline lookup, so an `is_draft` or
   closing-link difference whose fresh `updatedAt` is before the boundary is `unchecked` and fails
   verify; the stored side is read once, before the first request; and a known failure is
-  accepted by repository and number
+  accepted by repository and number. `verify --stored-only` runs the head check, the lock check,
+  and the child-count checks alone: no source is opened, no request is sent, and no token is
+  needed; it exits 0, or 2 on a mismatch or a `--repo` entry no tracked stored repository is
+  named like, and refuses `--exact` and `--max-minutes`
 
 **Not implemented yet:** D37 in the sync (Step 3b-2a-3, D38), the REST sampler (Step 3b-2b-1),
 the rest of `verify` (Step 3b-2b-2: the timeline lookup, 5.4's reads for each repository, an

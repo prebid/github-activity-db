@@ -102,6 +102,7 @@ uv run ghactivity sync --break-lock           # Mark a running sync aborted and 
 # Check DATABASE_URL against GitHub; writes nothing to the database (see "Verify" below)
 uv run ghactivity verify                      # Every configured repository
 uv run ghactivity verify --repo prebid/go-gdpr --exact --report verify.json
+uv run ghactivity verify --stored-only        # Stored totals only: no request, no GITHUB_TOKEN
 ```
 
 `ghactivity sync` follows [redesign plan](redesign-plan.md) 5.3: it exits 0 when every repository
@@ -124,7 +125,7 @@ flush at exit and exits 120 instead.
 `ghactivity verify [--repo OWNER/NAME]... [--exact] [--max-minutes N] [--report PATH]` checks the
 database against a fresh index of GitHub, as of the sync it follows ([redesign plan](redesign-plan.md)
 5.4; this is version 1, D43). It writes nothing to the database and claims no run. Run it after a
-sync:
+sync; `ghactivity verify --stored-only` runs only the checks that need no request (below).
 
 ```bash
 export GITHUB_TOKEN="$(gh auth token)"
@@ -162,14 +163,32 @@ verify reads the database, a database error, or a report path that cannot be ope
 names the database file.
 
 The summary on stdout gives each class's count and one line for each repository that is not
-clean. `--report PATH` writes the same as JSON (`"version": 1`): the exit code, whether `--exact`
-was given, what failed (`failing`), each class's count and pull-request numbers by repository (a
+clean. `--report PATH` writes the same as JSON (`"version": 2`): the mode (`"mode": "full"`), the
+exit code, whether `--exact` was given, what failed (`failing`), each class's count and
+pull-request numbers by repository (a
 repository that is not synced is listed under `not_synced` even without a difference), each
 repository's `last_run_id`, `last_outcome`, boundary, and per-class counts, each child-count
 check's parent rows, child rows, and mismatches, the unverified repositories with their reasons,
 and the GraphQL points, REST calls, and seconds verify spent. It is written on every exit after
 the start, marked `"complete": false` with a `reason` when verify stopped early, and a report
 that cannot be written at exit turns an exit 0 or 2 into 1.
+
+`ghactivity verify --stored-only [--repo OWNER/NAME]... [--report PATH]` runs the head check, the
+lock check, and the child-count checks, and nothing else: it opens no source, sends no request to
+GitHub, and needs no `GITHUB_TOKEN`, so it compares nothing with GitHub and reports no class. It
+exists so that a caller can run the full verify, which indexes every repository again, less often
+than the sync.
+
+- It exits 0 when every stored total equals its child rows and 2 on a mismatch. It never starts,
+  and exits 1, for the causes above that need no request.
+- `--exact` and `--max-minutes` do not apply and are refused as usage errors (exit 1).
+- Without `--repo` it checks every stored repository. With `--repo` it checks the tracked stored
+  repository each entry names, ignoring case: it resolves nothing, so it knows a repository only
+  by the name it is stored under. An entry that names none (one never synced, one a sync marked
+  untracked, or one GitHub renamed, which is stored under its new name) is reported as
+  unverified and makes the exit 2.
+- The summary says that only the stored checks ran, and the report holds `"mode": "stored_only"`,
+  every class at zero, and no repository except an unverified `--repo` entry.
 
 ### Code Quality
 
