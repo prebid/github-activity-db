@@ -2,7 +2,9 @@
 
 Each case builds what GitHub holds through the model, syncs with the engine, changes GitHub or
 the stored rows, and checks verify's classes, exit code, and requests. ``verify`` here fails a
-case whose database file changed, so every case also shows that verify writes nothing.
+case whose database file changed, so every case also shows that verify writes nothing; with
+``stored_only`` it gives verify a source that fails the case when it is opened, and fails a case
+that sent a request.
 """
 
 from __future__ import annotations
@@ -74,15 +76,34 @@ def options(world: World, **given: Any) -> VerifyOptions:
     return VerifyOptions(database_url=world.url, config=world.config(), **given)
 
 
+def no_source(deadline: datetime | None = None) -> Any:
+    """The source of a verify that must open none."""
+    pytest.fail("a stored-only verify opened a source")
+
+
+def source_of(world: World, given: dict[str, Any]) -> Any:
+    return no_source if given.get("stored_only") else world.scenario.source
+
+
 async def verify(world: World, **given: Any) -> Verification:
-    """Run verify over the world; the database file's bytes are the same afterwards."""
-    before = digest(world.database)
+    """Run verify over the world; the database file's bytes are the same afterwards. A
+    ``stored_only`` verify gets a source that fails the case if it is opened, and has sent no
+    request afterwards."""
+    before = (digest(world.database), requests(world))
     try:
         return await verification.verify(
-            options(world, **given), open_source=world.scenario.source, clock=world.scenario.clock
+            options(world, **given), open_source=source_of(world, given), clock=world.scenario.clock
         )
     finally:
-        assert digest(world.database) == before
+        assert digest(world.database) == before[0]
+        if given.get("stored_only"):
+            assert requests(world) == before[1]
+
+
+@pytest.fixture(params=[False, True], ids=["full", "stored only"])
+def stored_only(request: pytest.FixtureRequest) -> bool:
+    """Both modes, for what they share: every read of the database and the report file."""
+    return bool(request.param)
 
 
 def found(result: Verification) -> dict[str, dict[str, list[int]]]:
@@ -1039,7 +1060,7 @@ def assert_untouched(earlier: Path, none: Path) -> None:
     ids=["no deadline", "a deadline not yet reached", "a deadline 9:59 past"],
 )
 async def test_a_running_sync_refuses_verify_before_any_request(
-    world: World, tmp_path: Path, past: timedelta | None
+    world: World, tmp_path: Path, past: timedelta | None, stored_only: bool
 ) -> None:
     project(world)
     await world.sync()
@@ -1049,7 +1070,7 @@ async def test_a_running_sync_refuses_verify_before_any_request(
 
     for report in (earlier, none):
         with pytest.raises(SyncRunning) as refused:
-            await verify(world, report=report)
+            await verify(world, report=report, stored_only=stored_only)
         assert refused.value.runs == (2,)
         assert str(refused.value) == (
             "sync run 2 is running; verify reads a database no sync is writing"
@@ -1060,13 +1081,13 @@ async def test_a_running_sync_refuses_verify_before_any_request(
 
 
 async def test_a_running_row_ten_minutes_past_its_deadline_does_not_stop_verify(
-    world: World,
+    world: World, stored_only: bool
 ) -> None:
     project(world)
     await world.sync()
     running_run(world, world.scenario.clock.now() - timedelta(minutes=10))
 
-    result = await verify(world)
+    result = await verify(world, stored_only=stored_only)
 
     assert result.exit_code == 0
     # Verify claims nothing, so the stale row stays for the next claim to reclaim.
@@ -1101,8 +1122,9 @@ async def test_a_sync_that_claims_while_verify_reads_the_database_refuses_it(
     finished_at: str | None,
     exit_code: int | None,
     message: str,
+    stored_only: bool,
 ) -> None:
-    """Another process claims a run between verify's reads, when its snapshot reads the pull
+    """Another process claims a run between verify's reads, at its first read of the pull
     requests; in the second case it has closed the run again before verify's last read."""
     project(world)
     await world.sync()
@@ -1130,8 +1152,8 @@ async def test_a_sync_that_claims_while_verify_reads_the_database_refuses_it(
 
     with listening("before_cursor_execute", claim), pytest.raises(SyncRunning) as refused:
         await verification.verify(
-            options(world, report=earlier),
-            open_source=world.scenario.source,
+            options(world, report=earlier, stored_only=stored_only),
+            open_source=no_source if stored_only else world.scenario.source,
             clock=world.scenario.clock,
         )
 
@@ -1142,7 +1164,7 @@ async def test_a_sync_that_claims_while_verify_reads_the_database_refuses_it(
 
 
 async def test_the_head_check_refuses_an_older_revision_before_any_request(
-    world: World, tmp_path: Path
+    world: World, tmp_path: Path, stored_only: bool
 ) -> None:
     project(world)
     await world.sync()
@@ -1152,7 +1174,7 @@ async def test_the_head_check_refuses_an_older_revision_before_any_request(
 
     for report in (earlier, none):
         with pytest.raises(HeadCheckError) as refused:
-            await verify(world, report=report)
+            await verify(world, report=report, stored_only=stored_only)
         assert str(refused.value) == (
             f"the database is at revision older, not the code's head {HEAD_REVISION}; "
             "run `alembic upgrade head`"
@@ -1163,7 +1185,7 @@ async def test_the_head_check_refuses_an_older_revision_before_any_request(
 
 
 async def test_the_head_check_refuses_a_missing_file_and_creates_none(
-    world: World, tmp_path: Path
+    world: World, tmp_path: Path, stored_only: bool
 ) -> None:
     project(world)
     missing = tmp_path / "missing.db"
@@ -1172,9 +1194,12 @@ async def test_the_head_check_refuses_a_missing_file_and_creates_none(
     with pytest.raises(HeadCheckError):
         await verification.verify(
             VerifyOptions(
-                database_url=f"sqlite+aiosqlite:///{missing}", config=world.config(), report=earlier
+                database_url=f"sqlite+aiosqlite:///{missing}",
+                config=world.config(),
+                report=earlier,
+                stored_only=stored_only,
             ),
-            open_source=world.scenario.source,
+            open_source=no_source if stored_only else world.scenario.source,
             clock=world.scenario.clock,
         )
 
@@ -1184,9 +1209,9 @@ async def test_the_head_check_refuses_a_missing_file_and_creates_none(
 
 
 async def test_a_database_error_before_the_first_request_starts_nothing(
-    world: World, tmp_path: Path
+    world: World, tmp_path: Path, stored_only: bool
 ) -> None:
-    """A table the snapshot reads is gone from this copy of the database."""
+    """A table verify reads in either mode is gone from this copy of the database."""
     project(world)
     await world.sync()
     world.execute("DROP TABLE pr_labels")
@@ -1195,7 +1220,7 @@ async def test_a_database_error_before_the_first_request_starts_nothing(
 
     for report in (earlier, none):
         with pytest.raises(LocalDatabaseError) as refused:
-            await verify(world, report=report)
+            await verify(world, report=report, stored_only=stored_only)
         assert str(refused.value) == "OperationalError: no such table: pr_labels"
 
     assert requests(world) == before
@@ -1203,7 +1228,7 @@ async def test_a_database_error_before_the_first_request_starts_nothing(
 
 
 async def test_a_report_path_that_cannot_be_opened_starts_nothing(
-    world: World, tmp_path: Path
+    world: World, tmp_path: Path, stored_only: bool
 ) -> None:
     project(world)
     await world.sync()
@@ -1213,7 +1238,7 @@ async def test_a_report_path_that_cannot_be_opened_starts_nothing(
 
     for report in (tmp_path / "absent" / "report.json", folder):
         with pytest.raises(ReportNotWritable) as refused:
-            await verify(world, report=report)
+            await verify(world, report=report, stored_only=stored_only)
         assert refused.value.path == report
 
     assert requests(world) == before
@@ -1222,7 +1247,7 @@ async def test_a_report_path_that_cannot_be_opened_starts_nothing(
 
 
 async def test_a_report_path_that_names_the_database_is_refused(
-    world: World, tmp_path: Path
+    world: World, tmp_path: Path, stored_only: bool
 ) -> None:
     """Opening the report empties the file it names; the database file is never that file,
     under its own name or a link to it."""
@@ -1234,7 +1259,7 @@ async def test_a_report_path_that_names_the_database_is_refused(
 
     for report in (world.database, link):
         with pytest.raises(ReportNotWritable) as refused:
-            await verify(world, report=report)
+            await verify(world, report=report, stored_only=stored_only)
         assert str(refused.value) == (
             f"cannot open the report {report} for writing: it is the database file"
         )
@@ -1275,7 +1300,8 @@ async def test_the_report_of_a_small_verify(world: World, tmp_path: Path) -> Non
     assert json.loads(text) == result.document()
     zero = {"parents": 3, "rows": 0, "mismatches": []}
     assert json.loads(text) == {
-        "version": 1,
+        "version": 2,
+        "mode": "full",
         "exit_code": 2,
         "exact": False,
         "complete": True,
@@ -1466,7 +1492,7 @@ async def test_an_interrupt_writes_the_report_with_130_and_is_re_raised(
         False,
         "interrupted",
     )
-    assert (document["version"], document["graphql_points"]) == (1, 1)
+    assert (document["version"], document["mode"], document["graphql_points"]) == (2, "full", 1)
 
 
 @pytest.mark.parametrize(("ready", "code"), [(False, 0), (True, 2)], ids=["exit 0", "exit 2"])
@@ -1590,40 +1616,34 @@ async def test_each_child_count_check_states_the_rows_it_compared(world: World) 
     assert (result.exit_code, result.failing, result.differences) == (0, (), ())
 
 
-@pytest.mark.parametrize(
-    ("check", "change", "number", "total"),
-    [
-        ("pr_files", "DELETE FROM pr_files WHERE ordinal = 0", 1, 2),
-        (
-            "pr_commits",
-            "DELETE FROM pr_commits WHERE sha = (SELECT min(sha) FROM pr_commits)",
-            1,
-            5,
-        ),
-        ("pr_reviews", "DELETE FROM pr_reviews WHERE id = (SELECT min(id) FROM pr_reviews)", 1, 2),
-        ("pr_labels", "DELETE FROM pr_labels WHERE name = 'bug'", 1, 1),
-        (
-            "pr_closing_issues_user_linked",
-            "UPDATE pr_closing_issues SET user_linked = 0 WHERE issue_number = 6",
-            1,
-            1,
-        ),
-        (
-            "pr_comments",
-            "DELETE FROM pr_comments WHERE id = (SELECT min(id) FROM pr_comments)",
-            1,
-            3,
-        ),
-        ("pr_review_requests", "DELETE FROM pr_review_requests WHERE ordinal = 0", 1, 1),
-        ("pr_assignees", "DELETE FROM pr_assignees", 1, 1),
-        ("repo_labels", "DELETE FROM repo_labels WHERE name = 'feature'", None, 2),
-    ],
-)
+# One child row gone from the copy of the database ``with_children`` wrote, or for the
+# user-linked check no longer marked: the check, the change, and the parent whose total is then
+# one above its rows.
+ROW_GONE = [
+    ("pr_files", "DELETE FROM pr_files WHERE ordinal = 0", 1, 2),
+    ("pr_commits", "DELETE FROM pr_commits WHERE sha = (SELECT min(sha) FROM pr_commits)", 1, 5),
+    ("pr_reviews", "DELETE FROM pr_reviews WHERE id = (SELECT min(id) FROM pr_reviews)", 1, 2),
+    ("pr_labels", "DELETE FROM pr_labels WHERE name = 'bug'", 1, 1),
+    (
+        "pr_closing_issues_user_linked",
+        "UPDATE pr_closing_issues SET user_linked = 0 WHERE issue_number = 6",
+        1,
+        1,
+    ),
+    ("pr_comments", "DELETE FROM pr_comments WHERE id = (SELECT min(id) FROM pr_comments)", 1, 3),
+    ("pr_review_requests", "DELETE FROM pr_review_requests WHERE ordinal = 0", 1, 1),
+    ("pr_assignees", "DELETE FROM pr_assignees", 1, 1),
+    ("repo_labels", "DELETE FROM repo_labels WHERE name = 'feature'", None, 2),
+]
+# The same for a closing link, which the full verify also compares with the index.
+LINK_GONE = ("pr_closing_issues", "DELETE FROM pr_closing_issues WHERE issue_number = 5", 1, 2)
+
+
+@pytest.mark.parametrize(("check", "change", "number", "total"), ROW_GONE)
 async def test_a_total_that_differs_from_its_child_rows_fails_verify(
     world: World, check: str, change: str, number: int | None, total: int
 ) -> None:
-    """One child row is gone from this copy of the database, or for the user-linked check no
-    longer marked, so one check alone finds its total one above its rows."""
+    """One check alone finds its total one above its rows."""
     await with_children(world)
     world.execute(change)
 
@@ -1631,14 +1651,7 @@ async def test_a_total_that_differs_from_its_child_rows_fails_verify(
     exact = await verify(world, exact=True)
 
     mismatch = Mismatch(repository=JS, number=number, total=total, rows=total - 1)
-    # The user-linked check counts marked rows: none is gone, so no other check's rows change.
-    if check == "pr_closing_issues_user_linked":
-        assert default.child_counts == tuple(
-            each if each.check != check else ChildCount(check, each.total, 2, 0, (mismatch,))
-            for each in compared()
-        )
-    else:
-        assert default.child_counts == compared((check, mismatch))
+    assert default.child_counts == compared((check, mismatch))
     assert (default.exit_code, default.failing, default.differences) == (2, ("child_counts",), ())
     assert (exact.exit_code, exact.failing) == (2, ("child_counts",))
     assert default.document()["child_counts"][check]["mismatches"] == [
@@ -1650,7 +1663,7 @@ async def test_a_closing_link_row_gone_fails_its_check_and_differs_from_the_inde
     world: World,
 ) -> None:
     await with_children(world)
-    world.execute("DELETE FROM pr_closing_issues WHERE issue_number = 5")
+    world.execute(LINK_GONE[1])
 
     result = await verify(world)
 
@@ -1658,3 +1671,257 @@ async def test_a_closing_link_row_gone_fails_its_check_and_differs_from_the_inde
     # The index still lists the link, and the pull request's updatedAt is before the boundary.
     assert differences(result) == [(1, "closing_links", "unchecked")]
     assert (result.exit_code, result.failing) == (2, ("unchecked", "child_counts"))
+
+
+# --------------------------------------------------------------------------------------------
+# --stored-only: the child-count checks alone, with no request
+# --------------------------------------------------------------------------------------------
+async def test_stored_only_states_the_rows_each_check_compared_and_sends_no_request(
+    world: World,
+) -> None:
+    await with_children(world)
+    before = requests(world)
+
+    result = await verify(world, stored_only=True)
+    full = await verify(world)
+
+    # The same parents and child rows as the full verify compares, which the model gives.
+    assert result.child_counts == full.child_counts == compared()
+    assert (result.exit_code, result.failing, result.complete, result.reason) == (0, (), True, None)
+    assert (result.stored_only, result.exact, full.stored_only) == (True, False, False)
+    # Nothing is compared with GitHub: no difference, no repository, nothing spent.
+    assert (result.differences, result.repositories, found(result)) == ((), (), {})
+    assert (result.graphql_points, result.rest_calls, result.seconds) == (0, 0, 0.0)
+    # Only the full verify sent requests: its resolve and its index.
+    assert sent(world, before) == ["Resolve", "PullRequestIndex"]
+
+
+@pytest.mark.parametrize(("check", "change", "number", "total"), [*ROW_GONE, LINK_GONE])
+async def test_stored_only_fails_on_a_total_that_differs_from_its_child_rows(
+    world: World, check: str, change: str, number: int | None, total: int
+) -> None:
+    await with_children(world)
+    world.execute(change)
+
+    result = await verify(world, stored_only=True)
+
+    mismatch = Mismatch(repository=JS, number=number, total=total, rows=total - 1)
+    assert result.child_counts == compared((check, mismatch))
+    assert (result.exit_code, result.failing) == (2, ("child_counts",))
+    assert (result.differences, result.repositories) == ((), ())
+
+
+async def test_stored_only_compares_nothing_with_github(world: World) -> None:
+    """GitHub differs from the stored rows in ways the full verify fails on; the stored rows
+    still equal their totals, so the stored checks pass."""
+    scenario = world.scenario
+    repository, author = project(world, pulls=4)
+    repository.pulls[2].set(isDraft=True)
+    await world.sync()
+    repository.pulls[1].touch()
+    repository.pulls[2].set(isDraft=False)
+    repository.pulls[3].gone = True
+    world.execute("DELETE FROM pull_requests WHERE number = 4")
+    scenario.open_pull_request(repository, author)
+
+    full = await verify(world)
+    result = await verify(world, stored_only=True)
+
+    assert found(full) == {
+        "drift": {JS: [1, 5]},
+        "removed_since_sync": {JS: [3]},
+        "unchecked": {JS: [2]},
+        "error": {JS: [4]},
+    }
+    assert (full.exit_code, full.failing) == (2, ("unchecked", "error"))
+    assert (result.exit_code, result.failing, found(result)) == (0, (), {})
+    # The three stored pull requests, by each of their nine checks.
+    assert {check.check: check.parents for check in result.child_counts} == {
+        **{check.name: 3 for check in TOTAL_CHECKS},
+        "repo_labels": 1,
+    }
+
+
+async def test_stored_only_with_repo_checks_the_stored_repositories_it_names(
+    world: World,
+) -> None:
+    """A mismatch in a repository ``--repo`` does not name is not reported, and a name matches
+    its stored repository ignoring case."""
+    scenario = world.scenario
+    first, author = project(world, pulls=2)
+    first.pulls[1].add("comments", scenario.node("comments", by=author))
+    project(world, pulls=3, name="other")
+    await world.sync()
+    world.execute("DELETE FROM pr_comments")
+    # tracking.toml spells the second repository in another case than GitHub does.
+    world.tracked[1]["name"] = "OTHER"
+    named = tuple(e for e in world.config().config.repositories if e.name == "OTHER")
+
+    result = await verify(world, stored_only=True, repositories=named)
+    every = await verify(world, stored_only=True)
+
+    assert (result.exit_code, result.failing, result.repositories) == (0, (), ())
+    assert {check.check: (check.parents, check.mismatches) for check in result.child_counts} == {
+        **{check.name: (3, ()) for check in TOTAL_CHECKS},
+        "repo_labels": (1, ()),
+    }
+    assert (every.exit_code, every.failing) == (2, ("child_counts",))
+    assert {check.check: check.parents for check in every.child_counts} == {
+        **{check.name: 5 for check in TOTAL_CHECKS},
+        "repo_labels": 2,
+    }
+    assert [
+        (check.check, check.mismatches) for check in every.child_counts if check.mismatches
+    ] == [("pr_comments", (Mismatch(repository=JS, number=1, total=1, rows=0),))]
+
+
+async def test_stored_only_reports_a_repo_no_stored_repository_is_named_like(
+    world: World,
+) -> None:
+    """Without a request verify knows a repository only by its stored name. An entry that
+    names no tracked stored repository is unverified: one never synced, and one whose stored
+    row a sync marked untracked, which the full verify would resolve."""
+    project(world, pulls=2)
+    project(world, name="dropped")
+    await world.sync()
+    world.untrack("prebid/dropped")
+    marked = await world.sync()
+    assert world.rows("SELECT full_name, is_tracked FROM repositories ORDER BY id") == [
+        {"full_name": JS, "is_tracked": 1},
+        {"full_name": "prebid/dropped", "is_tracked": 0},
+    ]
+    world.track("prebid/dropped")
+    world.track("prebid/never")
+    entries = world.config().config.repositories
+
+    result = await verify(world, stored_only=True, repositories=entries)
+    unstored = await verify(world, stored_only=True, repositories=entries[1:])
+
+    reason = "no tracked stored repository has this name, and --stored-only resolves none"
+    assert marked.untracked == ("prebid/dropped",)
+    assert result.unverified() == [("prebid/dropped", reason), ("prebid/never", reason)]
+    assert result.repositories == tuple(
+        VerifiedRepository(
+            repository=name,
+            github_id=None,
+            state=SyncState(None, None, None, frozenset()),
+            not_synced=False,
+            unverified=reason,
+        )
+        for name in ("prebid/dropped", "prebid/never")
+    )
+    # The first entry's two pull requests are checked; an unverified entry fails verify.
+    assert (result.exit_code, result.failing, result.complete) == (2, ("unverified",), True)
+    assert {check.check: check.parents for check in result.child_counts} == {
+        **{check.name: 2 for check in TOTAL_CHECKS},
+        "repo_labels": 1,
+    }
+    # With no entry stored under its name, no row is compared, and verify still exits 2.
+    assert (unstored.exit_code, unstored.failing) == (2, ("unverified",))
+    assert {check.parents for check in unstored.child_counts} == {0}
+
+
+async def test_stored_only_does_not_find_a_renamed_repository_by_its_configured_name(
+    world: World,
+) -> None:
+    """GitHub renamed the repository, a sync stored its new name, and ``tracking.toml`` still
+    lists the old one: the full verify resolves it, and a stored-only one reports it unverified,
+    never as checked."""
+    scenario = world.scenario
+    repository, _ = project(world, pulls=2)
+    await world.sync()
+    scenario.rename_repository(repository, "Prebid2.js")
+    await world.sync()
+    assert world.rows("SELECT full_name FROM repositories") == [{"full_name": "prebid/Prebid2.js"}]
+    named = world.config().config.repositories
+
+    full = await verify(world, repositories=named)
+    result = await verify(world, stored_only=True, repositories=named)
+    every = await verify(world, stored_only=True)
+
+    assert (full.exit_code, full.unverified()) == (0, [])
+    assert {check.parents for check in full.child_counts} == {2, 1}
+    assert result.unverified() == [
+        (JS, "no tracked stored repository has this name, and --stored-only resolves none")
+    ]
+    assert (result.exit_code, result.failing) == (2, ("unverified",))
+    assert {check.parents for check in result.child_counts} == {0}
+    # Without --repo the mode checks every stored repository, whatever its name.
+    assert (every.exit_code, every.repositories) == (0, ())
+    assert {check.parents for check in every.child_counts} == {2, 1}
+
+
+async def test_the_report_of_a_stored_only_verify(world: World, tmp_path: Path) -> None:
+    scenario = world.scenario
+    repository, author = project(world, pulls=2)
+    repository.pulls[1].add("comments", scenario.node("comments", by=author))
+    scenario.add_label(repository, "bug")
+    await world.sync()
+    # A difference the full verify reports: the report of this mode holds none.
+    repository.pulls[2].touch()
+    path = tmp_path / "report.json"
+
+    result = await verify(world, stored_only=True, report=path)
+
+    text = path.read_text()
+    assert text.endswith("}\n")
+    assert json.loads(text) == result.document()
+    zero = {"parents": 2, "rows": 0, "mismatches": []}
+    assert json.loads(text) == {
+        "version": 2,
+        "mode": "stored_only",
+        "exit_code": 0,
+        "exact": False,
+        "complete": True,
+        "reason": None,
+        "failing": [],
+        "classes": no_differences(),
+        "accepted_failures": {},
+        "repositories": [],
+        "child_counts": {
+            "pr_files": {"total": "pull_requests.files_total", **zero},
+            "pr_commits": {"total": "pull_requests.commits_total", **zero},
+            "pr_reviews": {"total": "pull_requests.reviews_total", **zero},
+            "pr_labels": {"total": "pull_requests.labels_total", **zero},
+            "pr_closing_issues": {"total": "pull_requests.closing_issues_total", **zero},
+            "pr_closing_issues_user_linked": {
+                "total": "pull_requests.user_linked_closing_issues_total",
+                **zero,
+            },
+            "pr_comments": {"total": "pull_requests.comments_total", **zero, "rows": 1},
+            "pr_review_requests": {"total": "pull_requests.review_requests_total", **zero},
+            "pr_assignees": {"total": "pull_requests.assignees_total", **zero},
+            "repo_labels": {
+                "total": "repositories.labels_total",
+                "parents": 1,
+                "rows": 1,
+                "mismatches": [],
+            },
+        },
+        "unverified": [],
+        "graphql_points": 0,
+        "rest_calls": 0,
+        "seconds": 0.0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("given", "message"),
+    [
+        ({"exact": True}, "stored_only compares nothing with GitHub, so exact does not apply"),
+        ({"max_minutes": 5}, "stored_only sends no request, so max_minutes does not apply"),
+    ],
+    ids=["exact", "max_minutes"],
+)
+def test_stored_only_takes_neither_exact_nor_max_minutes(
+    world: World, given: dict[str, Any], message: str
+) -> None:
+    """Each applies to the comparison with GitHub or to its requests, and alone each is taken."""
+    project(world)
+
+    with pytest.raises(ValueError) as refused:
+        options(world, stored_only=True, **given)
+
+    assert str(refused.value) == message
+    assert options(world, **given).stored_only is False
+    assert options(world, stored_only=True).stored_only is True

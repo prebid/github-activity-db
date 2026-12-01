@@ -4,7 +4,8 @@ In process through CliRunner over the scenario model, with the command's own sou
 whose HTTP transport the model's replay replaces, and the model's clock; and through the
 installed package in a child interpreter over go-gdpr's first-sync recordings. A verify that
 never starts exits 1 before any request and leaves the report path as it was; one that starts
-exits with verify's code and prints its summary.
+exits with verify's code and prints its summary. With ``--stored-only`` the command needs no token
+and opens no source: its cases replace ``common.open_source`` with one that fails them.
 """
 
 from __future__ import annotations
@@ -138,7 +139,7 @@ def test_verify_is_listed_with_its_options() -> None:
     options = _plain(runner.invoke(app, ["verify", "--help"]).stdout)
 
     assert " verify " in commands
-    for option in ("--repo", "--exact", "--max-minutes", "--report"):
+    for option in ("--repo", "--exact", "--max-minutes", "--report", "--stored-only"):
         assert f" {option} " in options, option
 
 
@@ -162,7 +163,19 @@ USAGE_ERRORS = [
     ),
     pytest.param(["--max-minutes", "0"], "0 is not in the range x>=1", id="max-minutes 0"),
     pytest.param(["--unknown"], "No such option: --unknown", id="unknown option"),
+    pytest.param(
+        ["--stored-only", "--exact"],
+        "--stored-only compares nothing with GitHub, so --exact does not apply",
+        id="stored-only with exact",
+    ),
+    pytest.param(
+        ["--stored-only", "--max-minutes", "5"],
+        "--stored-only sends no request, so --max-minutes does not apply",
+        id="stored-only with max-minutes",
+    ),
 ]
+# What the full verify and a stored-only one share: they never start for the same causes.
+MODES = pytest.mark.parametrize("mode", [[], ["--stored-only"]], ids=["full", "stored only"])
 
 
 @pytest.mark.parametrize(("args", "message"), USAGE_ERRORS)
@@ -208,14 +221,15 @@ def test_an_invalid_tracking_config_exits_1(
     assert not (tmp_path / "report.json").exists()
 
 
+@MODES
 def test_a_database_not_at_head_exits_1(
-    world: World, ghactivity: Callable[..., Any], tmp_path: Path
+    world: World, ghactivity: Callable[..., Any], tmp_path: Path, mode: list[str]
 ) -> None:
     project(world)
     world.execute("UPDATE alembic_version SET version_num = 'older'")
     (tmp_path / "report.json").write_text("an earlier report\n")
 
-    result = ghactivity("verify", "--report", "report.json")
+    result = ghactivity("verify", "--report", "report.json", *mode)
 
     assert result.exit_code == 1
     assert (
@@ -226,15 +240,20 @@ def test_a_database_not_at_head_exits_1(
     assert (tmp_path / "report.json").read_text() == "an earlier report\n"
 
 
+@MODES
 def test_a_missing_database_file_exits_1_and_creates_none(
-    world: World, ghactivity: Callable[..., Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    world: World,
+    ghactivity: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: list[str],
 ) -> None:
     project(world)
     missing = tmp_path / "missing.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{missing}")
     get_settings.cache_clear()
 
-    result = ghactivity("verify", "--report", "report.json")
+    result = ghactivity("verify", "--report", "report.json", *mode)
 
     assert result.exit_code == 1, result.output
     assert "Verify did not start: database file not found" in _plain(result.output)
@@ -243,8 +262,9 @@ def test_a_missing_database_file_exits_1_and_creates_none(
     assert requests(world) == 0
 
 
+@MODES
 def test_a_running_sync_exits_1_and_names_the_run(
-    world: World, ghactivity: Callable[..., Any], tmp_path: Path
+    world: World, ghactivity: Callable[..., Any], tmp_path: Path, mode: list[str]
 ) -> None:
     project(world)
     sync(world, ghactivity)
@@ -257,7 +277,7 @@ def test_a_running_sync_exits_1_and_names_the_run(
     before = (requests(world), _digest(world.database))
     (tmp_path / "report.json").write_text("an earlier report\n")
 
-    result = ghactivity("verify", "--report", "report.json")
+    result = ghactivity("verify", "--report", "report.json", *mode)
 
     assert result.exit_code == 1
     assert (
@@ -268,14 +288,15 @@ def test_a_running_sync_exits_1_and_names_the_run(
     assert (tmp_path / "report.json").read_text() == "an earlier report\n"
 
 
+@MODES
 def test_a_report_path_that_cannot_be_opened_exits_1_before_any_request(
-    world: World, ghactivity: Callable[..., Any], tmp_path: Path
+    world: World, ghactivity: Callable[..., Any], tmp_path: Path, mode: list[str]
 ) -> None:
     project(world)
     sync(world, ghactivity)
     before = requests(world)
 
-    result = ghactivity("verify", "--report", "absent/report.json")
+    result = ghactivity("verify", "--report", "absent/report.json", *mode)
 
     assert result.exit_code == 1
     assert (
@@ -306,7 +327,8 @@ def test_a_clean_verify_exits_0_and_prints_its_summary(
         "GraphQL points 2, REST calls 0, 0 s",
     ]
     document = json.loads((tmp_path / "report.json").read_text())
-    assert (document["version"], document["exit_code"], document["exact"]) == (1, 0, False)
+    assert (document["version"], document["mode"]) == (2, "full")
+    assert (document["exit_code"], document["exact"]) == (0, False)
     assert _digest(world.database) == before
 
 
@@ -476,6 +498,7 @@ def test_every_option_reaches_verify(
     # tracking.toml order, the two named.
     assert options.repositories == (entries[0], entries[2])
     assert (options.exact, options.max_minutes, options.report) == (exact, 30, Path("r.json"))
+    assert options.stored_only is False
     assert options.database_url == world.url
     assert options.config.source == str(tmp_path / "tracking.toml")
     assert requests(world) == 0
@@ -504,6 +527,148 @@ def test_without_options_verify_covers_every_repository_with_no_deadline_or_repo
         None,
         None,
     )
+
+
+# --------------------------------------------------------------------------------------------
+# --stored-only
+# --------------------------------------------------------------------------------------------
+STORED_ONLY = "Stored checks only: no request was sent, and nothing was compared with GitHub"
+
+
+@pytest.fixture
+def no_github(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No token is set, and a source the command opens fails the test."""
+
+    def opened(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("verify --stored-only opened a source")
+
+    monkeypatch.delenv("GITHUB_TOKEN")
+    monkeypatch.setattr(common, "open_source", opened)
+    get_settings.cache_clear()
+
+
+def test_stored_only_needs_no_token_and_sends_no_request(
+    world: World, ghactivity: Callable[..., Any], tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    scenario = world.scenario
+    repository, author = project(world, pulls=2)
+    repository.pulls[1].add("comments", scenario.node("comments", by=author))
+    sync(world, ghactivity)
+    # A difference the full verify reports, which this mode does not look for.
+    repository.pulls[2].touch()
+    request.getfixturevalue("no_github")
+    before = (requests(world), _digest(world.database))
+
+    result = ghactivity("verify", "--stored-only", "--report", "report.json")
+    full = ghactivity("verify")
+
+    assert result.exit_code == 0, result.output
+    assert lines(result) == [
+        "Verify (--stored-only): exit 0",
+        STORED_ONLY,
+        "Child counts: 10 checks, 0 mismatched",
+        "GraphQL points 0, REST calls 0, 0 s",
+    ]
+    document = json.loads((tmp_path / "report.json").read_text())
+    assert (document["version"], document["mode"], document["exit_code"]) == (2, "stored_only", 0)
+    assert document["child_counts"]["pr_comments"] == {
+        "total": "pull_requests.comments_total",
+        "parents": 2,
+        "rows": 1,
+        "mismatches": [],
+    }
+    assert (requests(world), _digest(world.database)) == before
+    # Without the flag the command still needs the token.
+    assert full.exit_code == 1
+    assert "GITHUB_TOKEN is not set" in _plain(full.output)
+
+
+def test_stored_only_exits_2_on_a_mismatch_and_names_it(
+    world: World, ghactivity: Callable[..., Any], request: pytest.FixtureRequest
+) -> None:
+    scenario = world.scenario
+    repository, author = project(world, pulls=2)
+    repository.pulls[2].add("comments", scenario.node("comments", by=author))
+    sync(world, ghactivity)
+    world.execute("DELETE FROM pr_comments")
+    request.getfixturevalue("no_github")
+    before = requests(world)
+
+    result = ghactivity("verify", "--stored-only")
+
+    assert result.exit_code == 2, result.output
+    assert lines(result) == [
+        "Verify (--stored-only): exit 2: fails on child_counts",
+        STORED_ONLY,
+        "Child counts: 10 checks, 1 mismatched",
+        "Child count pr_comments: prebid/Prebid.js#2: rows 0, pull_requests.comments_total 1",
+        "GraphQL points 0, REST calls 0, 0 s",
+    ]
+    assert requests(world) == before
+
+
+def test_stored_only_with_repo_checks_the_named_repository(
+    world: World, ghactivity: Callable[..., Any], tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    project(world, pulls=2)
+    project(world, pulls=3, name="other")
+    sync(world, ghactivity)
+    world.track("prebid/never")
+    request.getfixturevalue("no_github")
+    before = requests(world)
+
+    named = ghactivity("verify", "--stored-only", "--repo", "PREBID/OTHER", "--report", "r.json")
+    unstored = ghactivity("verify", "--stored-only", "--repo", "prebid/never")
+
+    assert named.exit_code == 0, named.output
+    assert lines(named)[0] == "Verify (--stored-only): exit 0"
+    checks = json.loads((tmp_path / "r.json").read_text())["child_counts"]
+    assert {name: check["parents"] for name, check in checks.items()} == {
+        **dict.fromkeys(checks, 3),
+        "repo_labels": 1,
+    }
+    assert unstored.exit_code == 2, unstored.output
+    assert lines(unstored) == [
+        "Verify (--stored-only): exit 2: fails on unverified",
+        STORED_ONLY,
+        "Child counts: 10 checks, 0 mismatched",
+        "prebid/never: unverified: no tracked stored repository has this name, and "
+        "--stored-only resolves none",
+        "GraphQL points 0, REST calls 0, 0 s",
+    ]
+    assert requests(world) == before
+
+
+def test_stored_only_reaches_verify_with_a_source_that_cannot_be_opened(
+    world: World,
+    ghactivity: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    """A spy in verify's place: the command passes the mode with the other options it takes,
+    and a source that raises if verify were to open it."""
+    project(world)
+    project(world, name="other")
+    request.getfixturevalue("no_github")
+    called: list[tuple[VerifyOptions, Any]] = []
+    real = verification.verify
+
+    async def spy(options: VerifyOptions, **kwargs: Any) -> Verification:
+        called.append((options, kwargs["open_source"]))
+        return await real(options, **kwargs)
+
+    monkeypatch.setattr(verification, "verify", spy)
+
+    result = ghactivity("verify", "--stored-only", "--repo", "prebid/other", "--report", "r.json")
+
+    # No stored repository yet, so the entry is unverified; the options are what is checked.
+    assert result.exit_code == 2, result.output
+    ((options, open_source),) = called
+    entries = get_settings().tracking_config().config.repositories
+    assert (options.stored_only, options.exact, options.max_minutes) == (True, False, None)
+    assert (options.repositories, options.report) == ((entries[1],), Path("r.json"))
+    with pytest.raises(RuntimeError, match="opens no GitHub source"):
+        open_source(None)
 
 
 # --------------------------------------------------------------------------------------------
@@ -550,17 +715,20 @@ def _child(
     cwd: Path,
     setup: str = "",
     stdout: int = subprocess.PIPE,
+    token: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Run the installed package in an isolated interpreter over go-gdpr's first-sync
-    recordings, as ``tests/test_cli_sync.py`` does, after ``setup``."""
+    recordings, as ``tests/test_cli_sync.py`` does, after ``setup``; without ``token`` the
+    child's environment holds no ``GITHUB_TOKEN``."""
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(cwd),
         "GITHUB_SHA": "test",
-        "GITHUB_TOKEN": "test-token",
         "DATABASE_URL": f"sqlite+aiosqlite:///{database}",
         "TRACKING_CONFIG_PATH": str(tracking),
     }
+    if token:
+        env["GITHUB_TOKEN"] = "test-token"
     script = CHILD.format(root=str(ROOT), setup=setup, args=args)
     return subprocess.run(
         [sys.executable, "-I", "-c", script],
@@ -664,3 +832,53 @@ def test_a_sigint_exits_130_and_writes_the_report(
         "interrupted",
     )
     assert _digest(migrated_database) == before
+
+
+# A source the command opens ends the child at once with a code of its own.
+EXIT_3_ON_A_SOURCE = """\
+import os
+common.open_source = lambda *args, **kwargs: os._exit(3)
+"""
+
+
+def test_the_installed_command_runs_the_stored_checks_without_a_token(
+    migrated_database: Path, tracking: Path, tmp_path: Path
+) -> None:
+    synced = _child(["sync"], database=migrated_database, tracking=tracking, cwd=tmp_path)
+    assert synced.returncode == 0, synced.stderr
+    before = _digest(migrated_database)
+
+    checked = _child(
+        ["verify", "--stored-only", "--report", "report.json"],
+        database=migrated_database,
+        tracking=tracking,
+        cwd=tmp_path,
+        setup=EXIT_3_ON_A_SOURCE,
+        token=False,
+    )
+    full = _child(
+        ["verify"], database=migrated_database, tracking=tracking, cwd=tmp_path, token=False
+    )
+
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    assert checked.stdout.splitlines() == [
+        "Verify (--stored-only): exit 0",
+        STORED_ONLY,
+        "Child counts: 10 checks, 0 mismatched",
+        "GraphQL points 0, REST calls 0, 0 s",
+    ]
+    document = json.loads((tmp_path / "report.json").read_text())
+    assert (document["mode"], document["exit_code"], document["repositories"]) == (
+        "stored_only",
+        0,
+        [],
+    )
+    # go-gdpr's 11 pull requests, each compared by every pull-request check.
+    assert {name: check["parents"] for name, check in document["child_counts"].items()} == {
+        **dict.fromkeys(document["child_counts"], 11),
+        "repo_labels": 1,
+    }
+    assert _digest(migrated_database) == before
+    # Without the flag and without a token the command never starts.
+    assert full.returncode == 1, full.stdout + full.stderr
+    assert "GITHUB_TOKEN is not set" in _plain(full.stdout + full.stderr)

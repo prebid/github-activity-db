@@ -14,6 +14,9 @@ candidates, so verify compares as the sync plans.
 
 Version 1 leaves out 5.4's timeline lookup: an ``is_draft`` or closing-link difference whose
 fresh ``updatedAt`` is before the boundary is ``unchecked``.
+
+With ``stored_only`` verify reads the lock, the repositories' names, and the child-count checks,
+and stops there: it opens no source and sends no request, so it compares nothing with GitHub.
 """
 
 from __future__ import annotations
@@ -81,8 +84,12 @@ from github_activity_db.sync.snapshot import Snapshot, read_snapshot
 from github_activity_db.sync.writer import error_text
 from github_activity_db.tracking import TrackedRepository, TrackingConfigFile
 
-# The report's format; a change a reader must know about takes a new number.
-REPORT_VERSION: Final = 1
+# The report's format; a change a reader must know about takes a new number. Version 2 adds
+# ``mode``: in a ``stored_only`` report the classes are empty because nothing was compared with
+# GitHub, which a reader of version 1 would take for a comparison that found nothing.
+REPORT_VERSION: Final = 2
+MODE_FULL: Final = "full"
+MODE_STORED_ONLY: Final = "stored_only"
 
 # A repository whose last sync left one of these has not been synced (5.4).
 _NOT_SYNCED_OUTCOMES: Final = frozenset({"failed", "incomplete_index", "untracked"})
@@ -195,6 +202,20 @@ class VerifyOptions:
     exact: bool = False
     max_minutes: float | None = None
     report: Path | None = None
+    # --stored-only: the child-count checks alone, with no request to GitHub.
+    stored_only: bool = False
+
+    def __post_init__(self) -> None:
+        """Refuse the options a ``stored_only`` verify has no use for.
+
+        Raises:
+            ValueError: ``stored_only`` with ``exact`` or ``max_minutes``, which apply to the
+                comparison with GitHub and to its requests.
+        """
+        if self.stored_only and self.exact:
+            raise ValueError("stored_only compares nothing with GitHub, so exact does not apply")
+        if self.stored_only and self.max_minutes is not None:
+            raise ValueError("stored_only sends no request, so max_minutes does not apply")
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +297,10 @@ class Verification:
     ``complete`` is False when it stopped before its comparisons finished, and ``reason`` says
     why the exit code is 1 or 130. ``failing`` names what makes the exit code 2: classes,
     ``child_counts``, and ``unverified``. ``seconds`` runs from the start to the report's write.
+
+    With ``stored_only`` only the child-count checks ran: there are no differences, and
+    ``repositories`` holds only a ``--repo`` entry no stored repository is named like, which is
+    unverified.
     """
 
     exit_code: int
@@ -291,6 +316,7 @@ class Verification:
     seconds: float
     # Why --report could not be written at exit, which turns an exit 0 or 2 into 1.
     report_error: str | None = None
+    stored_only: bool = False
 
     def items(self, difference_class: DifferenceClass) -> dict[str, list[int]]:
         """The class's pull requests by repository, numbers ascending. A repository that is not
@@ -312,6 +338,7 @@ class Verification:
                 accepted.setdefault(difference.repository, set()).add(difference.number)
         return {
             "version": REPORT_VERSION,
+            "mode": MODE_STORED_ONLY if self.stored_only else MODE_FULL,
             "exit_code": self.exit_code,
             "exact": self.exact,
             "complete": self.complete,
@@ -487,37 +514,75 @@ class _Counted:
 
 
 @dataclass(frozen=True, slots=True)
-class _Stored:
-    """The database as verify read it before its first request."""
+class _Named:
+    """A stored repository's name and whether it is tracked."""
 
+    full_name: str
+    is_tracked: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Stored:
+    """The database as verify read it before its first request.
+
+    A ``stored_only`` verify reads the names and the checks; the sync states and the planner's
+    snapshot are the comparison's, and it leaves them empty.
+    """
+
+    # Each stored repository's name, by its github_id.
+    names: Mapping[int, _Named]
+    # Each check's reading, by repository github_id, in TOTAL_CHECKS order.
+    totals: tuple[Mapping[int, _Counted], ...]
     # Each stored repository's sync state, by its github_id.
     states: Mapping[int, SyncState]
     snapshot: Snapshot
-    # Each check's reading, by repository github_id, in TOTAL_CHECKS order.
-    totals: tuple[Mapping[int, _Counted], ...]
 
 
-async def _read_stored(database_url: str, at: datetime) -> _Stored:
-    """Read the lock, each repository's sync state, the planner's snapshot, and the child-count
-    checks, then the lock again: the engine's snapshot is several statements, so a sync that
-    claims between the two lock reads could show them two states, and verify does not start.
+async def _read_stored(database_url: str, at: datetime, *, stored_only: bool) -> _Stored:
+    """Read the lock, what the mode compares, and the lock again. The full verify reads each
+    repository's sync state, the planner's snapshot, which holds the names, and the child-count
+    checks; a ``stored_only`` one reads the names and the checks. The reads are several
+    statements, so a sync that claims between the two lock reads could show them two states,
+    and verify does not start.
 
     Raises:
         SyncRunning: a run holds the lock by the claim's rule, or one claimed during the reads.
         LocalDatabaseError: a read failed on the database (the busy timeout included).
     """
+    states: dict[int, SyncState] = {}
+    snapshot = Snapshot(repositories=())
     try:
         async with open_reader(database_url) as connection:
             newest = await _read_lock(connection, at)
-            states = await _read_states(connection)
-            snapshot = await read_snapshot(connection)
+            if stored_only:
+                names = await _read_names(connection)
+            else:
+                states = await _read_states(connection)
+                snapshot = await read_snapshot(connection)
+                names = {
+                    stored.github_id: _Named(stored.full_name, stored.is_tracked)
+                    for stored in snapshot.repositories
+                }
             totals = tuple([await _read_total(connection, check) for check in TOTAL_CHECKS])
             later = await _read_lock(connection, at)
     except DBAPIError as error:
         raise LocalDatabaseError(f"{type(error.orig).__name__}: {error.orig}") from error
     if later != newest:
         raise SyncRunning((later,), during_the_read=True)
-    return _Stored(states=states, snapshot=snapshot, totals=totals)
+    return _Stored(names=names, totals=totals, states=states, snapshot=snapshot)
+
+
+async def _read_names(connection: AsyncConnection) -> dict[int, _Named]:
+    """Each stored repository's name and tracking, in one statement: what a ``stored_only``
+    verify needs of the repositories, to name a mismatch and to find the rows ``--repo`` names."""
+    rows = (
+        await connection.execute(
+            select(Repository.github_id, Repository.full_name, Repository.is_tracked).order_by(
+                Repository.id
+            )
+        )
+    ).all()
+    return {row.github_id: _Named(row.full_name, row.is_tracked) for row in rows}
 
 
 async def _read_lock(connection: AsyncConnection, at: datetime) -> int:
@@ -835,7 +900,7 @@ class _Verify:
             for attempt in self.attempts
             for found in attempt.found
         )
-        child_counts = self._child_counts()
+        child_counts = _child_counts(self.stored, self._covered())
         verified = tuple(repositories)
         failing = _failing(self.options.exact, verified, differences, child_counts)
         complete = not (interrupted or self.fatal is not None or self.timed_out)
@@ -864,36 +929,95 @@ class _Verify:
             seconds=(self.clock.now() - self.started).total_seconds(),
         )
 
-    def _child_counts(self) -> tuple[ChildCount, ...]:
-        """Each check over the stored repositories verify covers: every stored one, or under
+    def _covered(self) -> set[int] | None:
+        """The stored repositories the child-count checks cover: every one (None), or under
         ``--repo`` those its entries resolved to or are named like."""
-        covered: set[int] | None = None
-        if self.options.repositories is not None:
-            covered = {
-                attempt.github_id for attempt in self.attempts if attempt.github_id is not None
-            }
-        names = {stored.github_id: stored.full_name for stored in self.stored.snapshot.repositories}
-        result: list[ChildCount] = []
-        for check, counted in zip(TOTAL_CHECKS, self.stored.totals, strict=True):
-            readings = [
-                (names[github_id], reading)
-                for github_id, reading in counted.items()
-                if covered is None or github_id in covered
-            ]
-            result.append(
-                ChildCount(
-                    check=check.name,
-                    total=check.total,
-                    parents=sum(reading.parents for _, reading in readings),
-                    rows=sum(reading.rows for _, reading in readings),
-                    mismatches=tuple(
-                        Mismatch(repository=name, number=number, total=total, rows=rows)
-                        for name, reading in readings
-                        for number, total, rows in reading.mismatches
-                    ),
-                )
+        if self.options.repositories is None:
+            return None
+        return {attempt.github_id for attempt in self.attempts if attempt.github_id is not None}
+
+
+def _child_counts(stored: _Stored, covered: set[int] | None) -> tuple[ChildCount, ...]:
+    """Each check over the stored repositories ``covered`` holds, by ``github_id``; None covers
+    every stored repository."""
+    result: list[ChildCount] = []
+    for check, counted in zip(TOTAL_CHECKS, stored.totals, strict=True):
+        readings = [
+            (stored.names[github_id].full_name, reading)
+            for github_id, reading in counted.items()
+            if covered is None or github_id in covered
+        ]
+        result.append(
+            ChildCount(
+                check=check.name,
+                total=check.total,
+                parents=sum(reading.parents for _, reading in readings),
+                rows=sum(reading.rows for _, reading in readings),
+                mismatches=tuple(
+                    Mismatch(repository=name, number=number, total=total, rows=rows)
+                    for name, reading in readings
+                    for number, total, rows in reading.mismatches
+                ),
             )
-        return tuple(result)
+        )
+    return tuple(result)
+
+
+# A --repo entry a stored_only verify finds no rows for: it resolves nothing, so it knows a
+# repository only by the name it is stored under.
+NOT_STORED_UNDER_THIS_NAME: Final = (
+    "no tracked stored repository has this name, and --stored-only resolves none"
+)
+
+
+def _stored_only(
+    options: VerifyOptions, stored: _Stored, clock: Clock, started: datetime
+) -> Verification:
+    """The result of a ``stored_only`` verify: the child-count checks over every stored
+    repository, or under ``--repo`` over the tracked stored repository each entry names,
+    ignoring case, as step 1 pairs an entry with its stored row before it resolves (5.3). An
+    entry that names none is unverified: its rows, if a rename stored them under another name,
+    were not checked."""
+    covered: set[int] | None = None
+    unverified: list[VerifiedRepository] = []
+    if options.repositories is not None:
+        tracked = {
+            named.full_name.lower(): github_id
+            for github_id, named in stored.names.items()
+            if named.is_tracked
+        }
+        covered = set()
+        for entry in options.repositories:
+            github_id = tracked.get(entry.full_name.lower())
+            if github_id is not None:
+                covered.add(github_id)
+            else:
+                unverified.append(
+                    VerifiedRepository(
+                        repository=entry.full_name,
+                        github_id=None,
+                        state=_NEVER_SYNCED,
+                        not_synced=False,
+                        unverified=NOT_STORED_UNDER_THIS_NAME,
+                    )
+                )
+    repositories = tuple(unverified)
+    child_counts = _child_counts(stored, covered)
+    failing = _failing(False, repositories, (), child_counts)
+    return Verification(
+        exit_code=EXIT_ATTENTION if failing else EXIT_COMPLETE,
+        exact=False,
+        complete=True,
+        reason=None,
+        failing=failing,
+        repositories=repositories,
+        differences=(),
+        child_counts=child_counts,
+        graphql_points=0,
+        rest_calls=0,
+        seconds=(clock.now() - started).total_seconds(),
+        stored_only=True,
+    )
 
 
 def _failing(
@@ -965,7 +1089,8 @@ def _finish(file: IO[str] | None, result: Verification) -> Verification:
 
 
 async def verify(options: VerifyOptions, *, open_source: OpenSource, clock: Clock) -> Verification:
-    """Verify the database against GitHub (plan 5.4, version 1), writing nothing to it.
+    """Verify the database against GitHub (plan 5.4, version 1), writing nothing to it. With
+    ``options.stored_only`` it runs the child-count checks alone: ``open_source`` is not called.
 
     Raises:
         HeadCheckError: the database file is missing or not at head.
@@ -981,8 +1106,16 @@ async def verify(options: VerifyOptions, *, open_source: OpenSource, clock: Cloc
     deadline = (
         None if options.max_minutes is None else started + timedelta(minutes=options.max_minutes)
     )
-    stored = await _read_stored(options.database_url, started)
+    stored = await _read_stored(options.database_url, started, stored_only=options.stored_only)
     file = _open_report(options.report, database_path(options.database_url))
+    if options.stored_only:
+        try:
+            checked = _stored_only(options, stored, clock, started)
+        except BaseException:
+            if file is not None:
+                file.close()
+            raise
+        return _finish(file, checked)
     run = _Verify(options, stored, clock, started)
     try:
         try:

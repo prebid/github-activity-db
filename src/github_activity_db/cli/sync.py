@@ -6,7 +6,8 @@ Every usage error exits 1, as a run that never starts does (gap 69): ``ExitCodeG
 file, a refused claim, a database error) is printed and exits 1. A run that starts prints its
 report and exits with the engine's code: 0, 2, or 1 (5.3 step 8). A verify that never starts (the
 same causes, a sync run holding the lock, a report path that cannot be opened) exits 1 before any
-request; one that starts prints its summary and exits with its own code: 0, 2, or 1 (5.4).
+request; one that starts prints its summary and exits with its own code: 0, 2, or 1 (5.4). With
+``--stored-only`` verify sends no request and needs no token.
 """
 
 from __future__ import annotations
@@ -16,8 +17,9 @@ import errno
 import os
 import sys
 from collections.abc import Iterable, Iterator
+from datetime import datetime
 from pathlib import Path
-from typing import Annotated, TextIO
+from typing import Annotated, NoReturn, TextIO
 
 import click
 import typer
@@ -27,7 +29,7 @@ import github_activity_db
 from github_activity_db.cli import common
 from github_activity_db.cli.common import run_async_command
 from github_activity_db.config import get_settings
-from github_activity_db.source import RepositoryRecord
+from github_activity_db.source import Clock, RepositoryRecord
 from github_activity_db.sync import engine, runs
 from github_activity_db.sync import verify as verification
 from github_activity_db.sync.deletions import AllowDeletionsError, parse_allow_deletions
@@ -161,15 +163,30 @@ def verify(
         list[Path] | None,
         typer.Option("--report", metavar="PATH", help="Write the JSON report to PATH."),
     ] = None,
+    stored_only: Annotated[
+        bool,
+        typer.Option(
+            "--stored-only",
+            help="Check only that stored child rows equal stored totals; send no request to "
+            "GitHub and need no token.",
+        ),
+    ] = False,
 ) -> None:
     """Check the database against a fresh index of GitHub, writing nothing to it (redesign plan
-    5.4, version 1)."""
+    5.4, version 1). With --stored-only, check the stored rows alone, without GitHub."""
     minutes = _once("--max-minutes", max_minutes)
     report_path = _once("--report", report)
+    if stored_only and exact:
+        raise click.UsageError(
+            "--stored-only compares nothing with GitHub, so --exact does not apply"
+        )
+    if stored_only and minutes is not None:
+        raise click.UsageError("--stored-only sends no request, so --max-minutes does not apply")
     settings = get_settings()
     file = settings.tracking_config()
     repositories = _configured(repo, file.config) if repo else None
-    token = common.github_token()
+    # Only a verify that reads GitHub needs the token.
+    token = None if stored_only else common.github_token()
     clock = common.clock()
     options = VerifyOptions(
         database_url=settings.database_url,
@@ -178,11 +195,12 @@ def verify(
         exact=exact,
         max_minutes=minutes,
         report=report_path,
+        stored_only=stored_only,
     )
     result = run_async_command(
         verification.verify(
             options,
-            open_source=lambda deadline: common.open_source(token, deadline=deadline, clock=clock),
+            open_source=_no_source if token is None else _source_with(token, clock),
             clock=clock,
         ),
         error_prefix="Verify did not start",
@@ -195,6 +213,15 @@ def verify(
             _discard(sys.stdout)
         _note(f"The summary could not be printed: {type(e).__name__}")
     raise typer.Exit(result.exit_code)
+
+
+def _source_with(token: str, clock: Clock) -> engine.OpenSource:
+    return lambda deadline: common.open_source(token, deadline=deadline, clock=clock)
+
+
+def _no_source(deadline: datetime | None) -> NoReturn:
+    """``verify --stored-only`` opens no source: it holds no token to open one with."""
+    raise RuntimeError("verify --stored-only opens no GitHub source")
 
 
 def _once[T](option: str, values: list[T] | None) -> T | None:
@@ -423,13 +450,17 @@ def verify_lines(result: Verification) -> Iterator[str]:
     """Verify's summary: its exit code and what fails it, each class's count, the child-count
     checks, one line for each repository that is not clean (its classes with their pull
     requests, or why it is not synced or unverified), each child-count mismatch, and what
-    verify spent. ``--report`` holds the same as JSON."""
-    mode = " (--exact)" if result.exact else ""
+    verify spent. ``--report`` holds the same as JSON. A ``--stored-only`` verify says that it
+    compared nothing with GitHub in place of the classes, which it does not compute."""
+    mode = " (--stored-only)" if result.stored_only else " (--exact)" if result.exact else ""
     failing = f": fails on {', '.join(result.failing)}" if result.failing else ""
     yield f"Verify{mode}: exit {result.exit_code}{failing}"
-    yield "Classes: " + ", ".join(
-        f"{label} {result.count(each)}" for each, label in _CLASS_LABELS.items()
-    )
+    if result.stored_only:
+        yield "Stored checks only: no request was sent, and nothing was compared with GitHub"
+    else:
+        yield "Classes: " + ", ".join(
+            f"{label} {result.count(each)}" for each, label in _CLASS_LABELS.items()
+        )
     mismatches = sum(len(check.mismatches) for check in result.child_counts)
     yield f"Child counts: {len(result.child_counts)} checks, {mismatches} mismatched"
     items = {each: result.items(each) for each in _CLASS_LABELS}
