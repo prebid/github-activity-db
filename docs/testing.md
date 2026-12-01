@@ -103,7 +103,8 @@ tests/
 │   ├── test_engine.py       # The engine's cases (redesign plan Step 3b-2a-2b-2)
 │   ├── test_first_sync.py   # go-gdpr's first sync from its recordings, without the model
 │   ├── test_seeded_runs.py  # Seeded random changes over several runs, each checked against...
-│   └── expected_state.py    # ...the database the model and its history give, never the writer
+│   ├── expected_state.py    # ...the database the model and its history give, never the writer
+│   └── test_verify.py       # verify's classes, exit codes, and report (plan 5.4, version 1, D43)
 ├── fixtures/history/       # Repository files as earlier commits hold them; README records blobs
 ├── fixtures/source/
 │   ├── recorded/            # Units recorded from public repositories (scripts/record_fixtures.py)
@@ -112,7 +113,7 @@ tests/
 ├── data_dictionary.py       # Reader for docs/data-dictionary.md
 ├── query_versions.json      # hydration_version -> hash of the query documents
 ├── schema_versions.json     # schema version -> consumer (table or view, column) pairs, view digests
-├── test_cli_app.py, test_cli_github.py, test_cli_sync.py   # The CLI, in process and installed
+├── test_cli_app.py, test_cli_github.py, test_cli_sync.py, test_cli_verify.py   # The CLI, in process and installed
 ├── test_data_dictionary.py  # The dictionary and the schema-version lock
 └── test_*.py                # Settings, logging, scripts, import boundaries, build inputs
 ```
@@ -292,6 +293,16 @@ run must see GitHub as the test left it.
   stored rows, the `sync_runs` row, the `repo_sync_state` rows the run wrote (`ended`), and the
   exit code. The `world` fixture fails a test that leaves an `AccountMissing` failure, except the
   one that fakes the writer's refusal.
+- **Verify cases**: `tests/sync/test_verify.py` syncs a `World` with the engine, changes GitHub
+  through the model or the stored rows in the test's copy of the database, and checks verify's
+  classes, exit code, and requests in both modes. Its `verify` helper fails a case whose database
+  file changed, so each case also shows that verify writes nothing; with `stored_only` it gives
+  verify a source that fails the case when it is opened and fails a case that sent a request, and
+  the cases of a verify that never starts run in both modes. Each child-count check states
+  the parent and child rows it compared, equal to what the model holds, and fails on that
+  database with one of its rows gone. A table of synthetic index entries holds the order of the
+  classes (`first_class`), with dates GitHub does not give together where only `createdAt` is at
+  the boundary.
 - **Seeded runs**: `tests/sync/test_seeded_runs.py` gives each of a few fixed seeds a small world
   and five runs, with random changes through the model's methods and random clock gaps between
   them. After each run `tests/sync/expected_state.py` computes the database the plan requires from
@@ -322,7 +333,11 @@ reaches the transport as in a real run. A child that kills itself with SIGKILL a
 committed item, under `subprocess.run(timeout=...)`, leaves its run `running` for a
 `--break-lock` resume. Children whose stdout, or stdout and stderr, are a pipe with no reader, one
 started with its stdout descriptor closed, and one whose stdout is a file at its RLIMIT_FSIZE exit
-with the run's code.
+with the run's code. `tests/test_cli_verify.py` runs `ghactivity verify` in process over the
+scenario model, syncing through the command first, and through the installed package over the
+first-sync recordings: after go-gdpr's sync, with a closed stdout, and under a real SIGINT, for
+which the child's transport gives the event loop a turn after each answer, as a connection does,
+so the cancellation reaches verify at its next request.
 
 ---
 

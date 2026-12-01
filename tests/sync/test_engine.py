@@ -25,8 +25,10 @@ from github_activity_db.db.schema import HEAD_REVISION, MIGRATION_REVISIONS
 from github_activity_db.source import PULL_REQUEST_HYDRATION_VERSION
 from github_activity_db.sync import writer
 from github_activity_db.sync.deletions import DeletionApproval, parse_allow_deletions
-from github_activity_db.sync.plan import Reason
+from github_activity_db.sync.engine import SyncOptions, plan_run
+from github_activity_db.sync.plan import Plan, Reason
 from github_activity_db.sync.runs import ClaimRefused, HeadCheckError
+from github_activity_db.sync.snapshot import Snapshot
 from github_activity_db.sync.writer import Pruned
 from tests.db.alembic_support import upgrade
 from tests.source.replay import synthetic
@@ -34,6 +36,7 @@ from tests.source.scenario import Scenario
 from tests.support import listening
 from tests.sync.engine_support import World, ended, outcomes, planned, project
 from tests.sync.records import fetch
+from tests.sync.support import snapshot_of
 
 
 @pytest.fixture
@@ -1969,6 +1972,103 @@ async def test_a_dry_run_stops_at_the_deadline_during_its_index(world: World) ->
         ("incomplete_index", "the deadline came before its index finished"),
     ]
     assert world.rows("SELECT id FROM sync_runs") == []
+
+
+def dry_options(world: World, **options: Any) -> SyncOptions:
+    return SyncOptions(
+        database_url=world.url,
+        config=world.config(),
+        trigger="manual",
+        code_version="test",
+        dry_run=True,
+        **options,
+    )
+
+
+async def test_plan_run_gives_what_a_dry_run_reports_from(world: World) -> None:
+    """``plan_run`` is the dry run's steps 1-3 and step 7 candidates over a source its caller
+    opened (verify, plan 5.4): the same repositories, plan, and candidates, and nothing
+    written."""
+    scenario = world.scenario
+    repository, author = project(world, pulls=4)
+    project(world, name="dropped")
+    repository.pulls[1].set(isDraft=True)
+    await world.sync()
+    world.untrack("prebid/dropped")
+    world.track("prebid/missing")
+    repository.pulls[1].set(isDraft=False)
+    repository.pulls[2].add("comments", scenario.node("comments", by=author))
+    repository.pulls[3].gone = True
+    scenario.open_pull_request(repository, author)
+    before = digest(world.database)
+
+    dry = await world.sync(dry_run=True, settle=False)
+    async with scenario.source() as source:
+        planned = await plan_run(dry_options(world), source, clock=scenario.clock, deadline=None)
+
+    assert digest(world.database) == before
+    assert [(r.configured, r.record, r.stored, r.reason) for r in planned.repositories] == [
+        (r.configured, r.record, r.stored, r.reason) for r in dry.repositories
+    ]
+    assert [r.reason for r in planned.repositories] == [
+        None,
+        "RepositoryNotFound: prebid/missing: repository not found",
+    ]
+    assert (planned.plan.queue, planned.plan.in_place_updates) == (
+        dry.planned,
+        dry.in_place_updates,
+    )
+    assert [item.number for item in planned.plan.queue] == [2, 5]
+    assert [update.number for update in planned.plan.in_place_updates] == [1]
+    assert tuple(r.deletions for r in planned.repositories if r.deletions) == dry.deletions
+    assert [c.number for c in dry.deletions[0].candidates] == [3]
+    indexed, missing = planned.repositories
+    assert indexed.index is not None and missing.index is None
+    assert [entry.number for entry in indexed.index.entries] == [1, 2, 4, 5]
+    # An entry failed to resolve, so no stored repository is untracked (5.3 step 1).
+    assert (planned.untracked, dry.untracked, planned.deadline_reached) == ((), (), False)
+    assert planned.snapshot == await snapshot_of(world.database)
+
+
+async def test_plan_run_reads_the_snapshot_it_is_given(world: World) -> None:
+    """A caller that read the stored rows already passes them: the plan compares GitHub with
+    that snapshot, here an empty one beside a database that holds the pull request."""
+    scenario = world.scenario
+    project(world)
+    await world.sync()
+    empty = Snapshot(repositories=())
+
+    async with scenario.source() as source:
+        own = await plan_run(dry_options(world), source, clock=scenario.clock, deadline=None)
+        given = await plan_run(
+            dry_options(world), source, clock=scenario.clock, deadline=None, snapshot=empty
+        )
+
+    assert [item.reasons for item in own.plan.queue] == []
+    assert [(item.number, item.reasons) for item in given.plan.queue] == [
+        (1, frozenset({Reason.NOT_STORED}))
+    ]
+    assert (given.snapshot, given.repositories[0].stored) == (empty, None)
+
+
+async def test_plan_run_with_no_repository_resolving_returns_each_reason(world: World) -> None:
+    """A run is fatal when no entry resolves (5.3 step 1); ``plan_run`` leaves that rule to its
+    caller and returns why each entry did not resolve, with nothing indexed or planned."""
+    scenario = world.scenario
+    world.track("prebid/missing")
+
+    dry = await world.sync(dry_run=True)
+    async with scenario.source() as source:
+        planned = await plan_run(dry_options(world), source, clock=scenario.clock, deadline=None)
+
+    assert (dry.exit_code, dry.error) == (
+        1,
+        "NoRepositoryResolved: no configured repository resolved",
+    )
+    assert [(r.record, r.index, r.reason, r.deletions) for r in planned.repositories] == [
+        (None, None, "RepositoryNotFound: prebid/missing: repository not found", None)
+    ]
+    assert planned.plan == Plan(queue=(), batches=(), in_place_updates=(), failures=(), coverage=())
 
 
 # --------------------------------------------------------------------------------------------

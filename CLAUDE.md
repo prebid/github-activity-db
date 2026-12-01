@@ -14,12 +14,15 @@ uv run pre-commit install
 cp .env.example .env  # Add GITHUB_TOKEN
 uv run alembic upgrade head  # builds github_activity.local.db; refuses the tracked github_activity.db
 
-# CLI (the github and sync commands need GITHUB_TOKEN="$(gh auth token)")
+# CLI (the github, sync, and verify commands need GITHUB_TOKEN="$(gh auth token)";
+# `verify --stored-only` needs none)
 uv run ghactivity --help
 uv run ghactivity github rate-limit --all                          # Rate-limit pools
 uv run ghactivity github test --pr 13481 --repo prebid/Prebid.js   # Resolve and hydrate one PR
 uv run ghactivity sync --repo prebid/go-gdpr --dry-run             # Plan a sync, write nothing
 uv run ghactivity sync --max-minutes 30                            # Sync into DATABASE_URL
+uv run ghactivity verify --repo prebid/go-gdpr --report verify.json  # Check it against GitHub
+uv run ghactivity verify --stored-only                             # Stored totals only; no request
 
 # Checks (CI runs the same: .github/workflows/check.yml)
 uv run pre-commit run --all-files  # ruff, mypy, file checks, quality gates
@@ -108,15 +111,28 @@ model in source, and `scripts/check_junit.py --same-as` compares two runs of the
   file that holds rows (5.1, gap 110): published snapshots hold them. Only the workflow's own
   token reads what is published; never upload a file a member's token synced (it would publish
   private organization memberships through `author_association`)
+- `ghactivity verify`, version 1 (plan 5.4, D43; `sync/verify.py`, `cli/sync.py`): the database
+  against a fresh index, read through the path a dry run takes (`engine.plan_run`); every class
+  of 5.4 in its order, with the lookup by number; the child-count checks; unverified
+  repositories; `--exact`; and a JSON `--report`. It writes nothing to the database and claims
+  no run, and exits 0, 2, or 1 as 5.4 says. Its limits: no timeline lookup, so an `is_draft` or
+  closing-link difference whose fresh `updatedAt` is before the boundary is `unchecked` and fails
+  verify; the stored side is read once, before the first request; and a known failure is
+  accepted by repository and number. `verify --stored-only` runs the head check, the lock check,
+  and the child-count checks alone: no source is opened, no request is sent, and no token is
+  needed; it exits 0, or 2 on a mismatch or a `--repo` entry no tracked stored repository is
+  named like, and refuses `--exact` and `--max-minutes`
 
 **Not implemented yet:** D37 in the sync (Step 3b-2a-3, D38), the REST sampler (Step 3b-2b-1),
-`verify` (Step 3b-2b-2), and the private repositories in the scheduled sync (D41 Phase 2). The
-tracked `github_activity.db` stays frozen at the first schema (D26).
+the rest of `verify` (Step 3b-2b-2: the timeline lookup, 5.4's reads for each repository, an
+accepted failure's error class and cause, the report's remaining fields, and the live
+acceptance; `verify --db-only` is Step 6a), and the private repositories in the scheduled sync
+(D41 Phase 2). The tracked `github_activity.db` stays frozen at the first schema (D26).
 
 **Planned in the redesign plan:** D37 in the sync (Step 3b-2a-3), the REST sampler (Step
-3b-2b-1), and verify (Step 3b-2b-2); GitHub Issues, closing-issue links, and default-branch
-activity (Step 4); the full bootstrap (Step 5); the private repositories with a GitHub App (D41
-Phase 2) and the rest of Step 6.
+3b-2b-1), and the rest of verify (Step 3b-2b-2); GitHub Issues, closing-issue links, and
+default-branch activity (Step 4); the full bootstrap (Step 5); the private repositories with a
+GitHub App (D41 Phase 2) and the rest of Step 6.
 
 **Out of Scope (Future):**
 - Webhooks / real-time sync
@@ -166,7 +182,13 @@ The only package that imports githubkit, and it imports neither SQLAlchemy nor `
 - `engine.py`: `sync(options, open_source=, clock=)` runs 5.3 steps 1-8, or with `dry_run` steps
   1-3 writing nothing; every repository's step-8 outcome and the exit code come from one record of
   what happened to it, so the close, a dry run, and the report agree. A run that never starts
-  raises before any `sync_runs` row; an interrupt closes the row `aborted` with 130 and is re-raised
+  raises before any `sync_runs` row; an interrupt closes the row `aborted` with 130 and is re-raised.
+  `plan_run` is the dry run's steps 1-3 and step 7 candidates over a source its caller opened
+- `verify.py`: `verify(options, open_source=, clock=)` reads the database once (the lock, each
+  repository's sync state, the planner's snapshot, the child-count checks, the lock again), then
+  GitHub through `plan_run`, and classes each difference with the first class of 5.4's order;
+  it raises before any request when it never starts, and otherwise returns its result and
+  writes `--report`
 
 ### Database (`db/`, `alembic/`)
 - Databases are built only by `alembic upgrade head`; tests copy one session template

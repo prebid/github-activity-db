@@ -241,6 +241,84 @@ async def sync(options: SyncOptions, *, open_source: OpenSource, clock: Clock) -
             raise
 
 
+@dataclass(frozen=True, slots=True)
+class PlannedRepository:
+    """One configured repository as steps 1-3 leave it, with step 7's candidates.
+
+    ``stored`` is the row it resolved to, or for an entry that did not resolve the tracked row
+    named like it. ``index`` is None when the repository did not resolve or its index did not
+    complete, and ``reason`` then says why. ``deletions`` is None when step 7 skips it.
+    """
+
+    configured: TrackedRepository
+    record: RepositoryRecord | None
+    stored: StoredRepository | None
+    index: PullRequestIndex | None
+    reason: str | None
+    deletions: Deletions | None
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedRun:
+    """What a dry run computes before it reports: the snapshot it planned from, each attempted
+    repository, the stored repositories step 8 would record as untracked, and the plan."""
+
+    snapshot: Snapshot
+    repositories: tuple[PlannedRepository, ...]
+    untracked: tuple[StoredRepository, ...]
+    plan: Plan
+    deadline_reached: bool
+
+
+async def plan_run(
+    options: SyncOptions,
+    source: GitHubSource,
+    *,
+    clock: Clock,
+    deadline: datetime | None,
+    snapshot: Snapshot | None = None,
+) -> PlannedRun:
+    """Steps 1-3 as a dry run runs them, then step 7's candidates over the planner's snapshot,
+    through ``source`` and writing nothing: GitHub's current view for verify (plan 5.4), which
+    compares it with ``snapshot``, the stored rows it read before its first request.
+
+    A run's rule that no entry resolving is fatal (5.3 step 1) is the caller's to apply: every
+    entry then carries its reason, and nothing is indexed or planned.
+
+    Raises:
+        FatalSourceError: GitHub's answer stops the run (5.3 step 4).
+        LocalDatabaseError: reading the snapshot failed, when none was given.
+    """
+    dry = _Sync(options, clock, deadline)
+    try:
+        await dry.steps_1_to_3(source, snapshot)
+    except NoRepositoryResolved:
+        pass
+    else:
+        await dry.delete(dry.snapshot)
+    return PlannedRun(
+        snapshot=dry.snapshot,
+        repositories=tuple(
+            PlannedRepository(
+                configured=r.configured,
+                record=r.record,
+                stored=(
+                    dry.snapshot.repository(r.record.github_id)
+                    if r.record is not None
+                    else r.stored
+                ),
+                index=r.index,
+                reason=r.failed or r.incomplete,
+                deletions=r.deletions,
+            )
+            for r in dry.repositories
+        ),
+        untracked=dry.untracked,
+        plan=dry.plan,
+        deadline_reached=dry.deadline_reached,
+    )
+
+
 @dataclass(eq=False)
 class _Repository:
     """A configured repository the run attempts, and what happened to it."""
@@ -342,9 +420,11 @@ class _Sync:
     # ----------------------------------------------------------------------------------------
     # Steps 1-3
     # ----------------------------------------------------------------------------------------
-    async def steps_1_to_3(self, source: GitHubSource) -> None:
+    async def steps_1_to_3(self, source: GitHubSource, snapshot: Snapshot | None = None) -> None:
+        """``snapshot`` is the planner's, for a caller that read it already (verify, which
+        reads the database only before its first request, 5.4); a run reads its own."""
         self.usage = source.usage
-        self.snapshot = await self.read_snapshot()
+        self.snapshot = snapshot if snapshot is not None else await self.read_snapshot()
         entries = (
             self.config.repositories
             if self.options.repositories is None

@@ -1,9 +1,13 @@
-"""`ghactivity sync` (redesign plan 5.3, 5.7): a run of the engine, or with --dry-run its plan.
+"""`ghactivity sync` (redesign plan 5.3, 5.7): a run of the engine, or with --dry-run its plan;
+and `ghactivity verify` (5.4, version 1, D43): the database against a fresh index.
 
 Every usage error exits 1, as a run that never starts does (gap 69): ``ExitCodeGroup`` turns a
 ``click.UsageError`` into that, and a failure before the claim (a missing or unmigrated database
 file, a refused claim, a database error) is printed and exits 1. A run that starts prints its
-report and exits with the engine's code: 0, 2, or 1 (5.3 step 8).
+report and exits with the engine's code: 0, 2, or 1 (5.3 step 8). A verify that never starts (the
+same causes, a sync run holding the lock, a report path that cannot be opened) exits 1 before any
+request; one that starts prints its summary and exits with its own code: 0, 2, or 1 (5.4). With
+``--stored-only`` verify sends no request and needs no token.
 """
 
 from __future__ import annotations
@@ -12,9 +16,10 @@ import contextlib
 import errno
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from datetime import datetime
 from pathlib import Path
-from typing import Annotated, TextIO
+from typing import Annotated, NoReturn, TextIO
 
 import click
 import typer
@@ -24,10 +29,12 @@ import github_activity_db
 from github_activity_db.cli import common
 from github_activity_db.cli.common import run_async_command
 from github_activity_db.config import get_settings
-from github_activity_db.source import RepositoryRecord
+from github_activity_db.source import Clock, RepositoryRecord
 from github_activity_db.sync import engine, runs
+from github_activity_db.sync import verify as verification
 from github_activity_db.sync.deletions import AllowDeletionsError, parse_allow_deletions
 from github_activity_db.sync.engine import RepositoryReport, SyncOptions, SyncReport
+from github_activity_db.sync.verify import DifferenceClass, Verification, VerifyOptions
 from github_activity_db.tracking import TrackedRepository, TrackingConfig
 
 
@@ -125,6 +132,98 @@ def sync(
     raise typer.Exit(report.exit_code)
 
 
+def verify(
+    repo: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--repo",
+            "-r",
+            metavar="OWNER/NAME",
+            help="Verify only this configured repository; give it once per repository.",
+        ),
+    ] = None,
+    exact: Annotated[
+        bool,
+        typer.Option(
+            "--exact",
+            help="Also fail on not synced, pending, halted deletion, removed since sync, and "
+            "known failures no accepted_failures entry accepts.",
+        ),
+    ] = False,
+    max_minutes: Annotated[
+        list[int] | None,
+        typer.Option(
+            "--max-minutes",
+            min=1,
+            metavar="N",
+            help="Issue no request after N minutes; verify then stops with a timeout.",
+        ),
+    ] = None,
+    report: Annotated[
+        list[Path] | None,
+        typer.Option("--report", metavar="PATH", help="Write the JSON report to PATH."),
+    ] = None,
+    stored_only: Annotated[
+        bool,
+        typer.Option(
+            "--stored-only",
+            help="Check only that stored child rows equal stored totals; send no request to "
+            "GitHub and need no token.",
+        ),
+    ] = False,
+) -> None:
+    """Check the database against a fresh index of GitHub, writing nothing to it (redesign plan
+    5.4, version 1). With --stored-only, check the stored rows alone, without GitHub."""
+    minutes = _once("--max-minutes", max_minutes)
+    report_path = _once("--report", report)
+    if stored_only and exact:
+        raise click.UsageError(
+            "--stored-only compares nothing with GitHub, so --exact does not apply"
+        )
+    if stored_only and minutes is not None:
+        raise click.UsageError("--stored-only sends no request, so --max-minutes does not apply")
+    settings = get_settings()
+    file = settings.tracking_config()
+    repositories = _configured(repo, file.config) if repo else None
+    # Only a verify that reads GitHub needs the token.
+    token = None if stored_only else common.github_token()
+    clock = common.clock()
+    options = VerifyOptions(
+        database_url=settings.database_url,
+        config=file,
+        repositories=repositories,
+        exact=exact,
+        max_minutes=minutes,
+        report=report_path,
+        stored_only=stored_only,
+    )
+    result = run_async_command(
+        verification.verify(
+            options,
+            open_source=_no_source if token is None else _source_with(token, clock),
+            clock=clock,
+        ),
+        error_prefix="Verify did not start",
+    )
+    try:
+        _print_lines(console, verify_lines(result))
+    except (UnicodeEncodeError, OSError) as e:
+        # As for sync: an output that cannot take the summary never changes the exit code.
+        if isinstance(e, OSError):
+            _discard(sys.stdout)
+        _note(f"The summary could not be printed: {type(e).__name__}")
+    raise typer.Exit(result.exit_code)
+
+
+def _source_with(token: str, clock: Clock) -> engine.OpenSource:
+    return lambda deadline: common.open_source(token, deadline=deadline, clock=clock)
+
+
+def _no_source(deadline: datetime | None) -> NoReturn:
+    """``verify --stored-only`` opens no source: it holds no token to open one with."""
+    raise RuntimeError("verify --stored-only opens no GitHub source")
+
+
 def _once[T](option: str, values: list[T] | None) -> T | None:
     """A single-valued option's value; click keeps the last of two silently (5.3 step 8)."""
     if not values:
@@ -197,7 +296,11 @@ def print_report(
     wrapping, and every character that does not print (a newline in an HTML error page, an escape
     sequence) shown as its escape, so text from GitHub can neither split an entry nor reach the
     terminal as a control."""
-    for line in report_lines(report, seconds=seconds, break_lock=break_lock):
+    _print_lines(console, report_lines(report, seconds=seconds, break_lock=break_lock))
+
+
+def _print_lines(console: Console, lines: Iterable[str]) -> None:
+    for line in lines:
         style = "red" if line.startswith("Error: ") else None
         console.print(
             _printable(line),
@@ -325,3 +428,68 @@ def _label_changes(stored: dict[str, str], record: RepositoryRecord) -> Iterator
     for node in sorted(stored.keys() & resolved.keys(), key=lambda node: stored[node]):
         if stored[node] != resolved[node]:
             yield f"label renamed {stored[node]} -> {resolved[node]}"
+
+
+# --------------------------------------------------------------------------------------------
+# Verify's summary
+# --------------------------------------------------------------------------------------------
+_CLASS_LABELS = {
+    DifferenceClass.NOT_SYNCED: "not synced",
+    DifferenceClass.KNOWN_FAILURE: "known failure",
+    DifferenceClass.PENDING: "pending",
+    DifferenceClass.HALTED_DELETION: "halted deletion",
+    DifferenceClass.DRIFT: "drift",
+    DifferenceClass.ASSOCIATION_DRIFT: "association drift",
+    DifferenceClass.REMOVED_SINCE_SYNC: "removed since sync",
+    DifferenceClass.UNCHECKED: "unchecked",
+    DifferenceClass.ERROR: "error",
+}
+
+
+def verify_lines(result: Verification) -> Iterator[str]:
+    """Verify's summary: its exit code and what fails it, each class's count, the child-count
+    checks, one line for each repository that is not clean (its classes with their pull
+    requests, or why it is not synced or unverified), each child-count mismatch, and what
+    verify spent. ``--report`` holds the same as JSON. A ``--stored-only`` verify says that it
+    compared nothing with GitHub in place of the classes, which it does not compute."""
+    mode = " (--stored-only)" if result.stored_only else " (--exact)" if result.exact else ""
+    failing = f": fails on {', '.join(result.failing)}" if result.failing else ""
+    yield f"Verify{mode}: exit {result.exit_code}{failing}"
+    if result.stored_only:
+        yield "Stored checks only: no request was sent, and nothing was compared with GitHub"
+    else:
+        yield "Classes: " + ", ".join(
+            f"{label} {result.count(each)}" for each, label in _CLASS_LABELS.items()
+        )
+    mismatches = sum(len(check.mismatches) for check in result.child_counts)
+    yield f"Child counts: {len(result.child_counts)} checks, {mismatches} mismatched"
+    items = {each: result.items(each) for each in _CLASS_LABELS}
+    for repository in result.repositories:
+        name = repository.repository
+        notes: list[str] = []
+        if repository.unverified is not None:
+            notes.append(f"unverified: {repository.unverified}")
+        for each, label in _CLASS_LABELS.items():
+            numbers = items[each].get(name)
+            if numbers:
+                notes.append(f"{label} {' '.join(f'#{number}' for number in numbers)}")
+            elif numbers is not None:
+                # Not synced, with no difference: the repository itself is what is reported.
+                notes.append(f"{label} (last outcome {repository.state.last_outcome or 'none'})")
+        if notes:
+            yield f"{name}: {'; '.join(notes)}"
+    for check in result.child_counts:
+        for mismatch in check.mismatches:
+            item = "" if mismatch.number is None else f"#{mismatch.number}"
+            yield (
+                f"Child count {check.check}: {mismatch.repository}{item}: rows {mismatch.rows}, "
+                f"{check.total} {mismatch.total}"
+            )
+    yield (
+        f"GraphQL points {result.graphql_points}, REST calls {result.rest_calls}, "
+        f"{result.seconds:.0f} s"
+    )
+    if result.report_error is not None:
+        yield f"Error: the report could not be written: {result.report_error}"
+    if result.reason is not None:
+        yield f"Error: {result.reason}"

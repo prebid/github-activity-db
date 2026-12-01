@@ -98,6 +98,11 @@ uv run ghactivity sync --max-minutes 30       # Stop issuing requests after 30 m
 uv run ghactivity sync --allow-deletions prebid/Prebid.js=40  # All candidates, if at most 40
 uv run ghactivity sync --prune-untracked      # Delete repositories already untracked
 uv run ghactivity sync --break-lock           # Mark a running sync aborted and claim the run
+
+# Check DATABASE_URL against GitHub; writes nothing to the database (see "Verify" below)
+uv run ghactivity verify                      # Every configured repository
+uv run ghactivity verify --repo prebid/go-gdpr --exact --report verify.json
+uv run ghactivity verify --stored-only        # Stored totals only: no request, no GITHUB_TOKEN
 ```
 
 `ghactivity sync` follows [redesign plan](redesign-plan.md) 5.3: it exits 0 when every repository
@@ -114,6 +119,76 @@ without one of its characters) leaves a line on stderr where stderr can take it,
 is the run's. When stderr cannot take what the process wrote to it (a closed pipe or a full disk:
 the error of a command line that never starts, or `-v` debug logs), the interpreter fails its
 flush at exit and exits 120 instead.
+
+### Verify
+
+`ghactivity verify [--repo OWNER/NAME]... [--exact] [--max-minutes N] [--report PATH]` checks the
+database against a fresh index of GitHub, as of the sync it follows ([redesign plan](redesign-plan.md)
+5.4; this is version 1, D43). It writes nothing to the database and claims no run. Run it after a
+sync; `ghactivity verify --stored-only` runs only the checks that need no request (below).
+
+```bash
+export GITHUB_TOKEN="$(gh auth token)"
+uv run ghactivity sync --repo prebid/go-gdpr
+uv run ghactivity verify --repo prebid/go-gdpr --exact --report verify.json
+```
+
+It reads the database once, before its first request, then resolves and indexes each repository
+as a dry run does and compares, by `github_id`, the stored pull requests with the fresh
+in-coverage set: missing, extra, and stale items (`github_updated_at`, `state`, `is_draft`,
+`author_association`, closing links). Each difference takes the first class that matches:
+
+| Class | Meaning | Fails |
+|-------|---------|-------|
+| not synced | The repository's last sync failed, did not index it, or left it untracked, or it was never synced | `--exact` |
+| known failure | The item has a `sync_failures` row | `--exact`, unless a `[sync].accepted_failures` entry names it |
+| pending | The item has a `sync_pending` row from the repository's last run | `--exact` |
+| halted deletion | A stored item outside the fresh set, in a repository whose deletions halted | `--exact` |
+| drift | GitHub's `createdAt` or `updatedAt` is at or after the boundary, the repository's `last_index_started_at`; an `author_association` difference is counted apart, as association drift | never |
+| removed since sync | A stored item the index no longer lists, whose number GitHub answers `NOT_FOUND` | `--exact` |
+| unchecked | An `is_draft` or closing-link difference whose fresh `updatedAt` is before the boundary (version 1 reads no timeline), or a lookup by number GitHub did not answer | always |
+| error | Anything else | always |
+
+Stored child rows must also equal their stored totals (`pr_files` rows and `files_total`, and so on
+for each child table, and `repo_labels` rows and `repositories.labels_total`); a mismatch fails
+verify. A repository verify cannot resolve, index, or look up is unverified, which fails it too.
+
+Exit codes: 0 when nothing failing occurred and no repository is unverified; 2 otherwise; 1 on a
+fatal error, when `--max-minutes` is reached, or when no repository could be verified; 130 on
+Ctrl-C. A verify that never starts exits 1 before any request and leaves `--report`'s path as it
+was: a usage error, an invalid `tracking.toml`, a missing token, a missing or unmigrated database
+file, a sync run holding the lock (a `running` row whose deadline is unset or less than 10
+minutes past; verify never breaks a lock, `sync --break-lock` does), a sync that claims while
+verify reads the database, a database error, or a report path that cannot be opened or that
+names the database file.
+
+The summary on stdout gives each class's count and one line for each repository that is not
+clean. `--report PATH` writes the same as JSON (`"version": 1`): the mode (`"mode": "full"`), the
+exit code, whether `--exact` was given, what failed (`failing`), each class's count and
+pull-request numbers by repository (a
+repository that is not synced is listed under `not_synced` even without a difference), each
+repository's `last_run_id`, `last_outcome`, boundary, and per-class counts, each child-count
+check's parent rows, child rows, and mismatches, the unverified repositories with their reasons,
+and the GraphQL points, REST calls, and seconds verify spent. It is written on every exit after
+the start, marked `"complete": false` with a `reason` when verify stopped early, and a report
+that cannot be written at exit turns an exit 0 or 2 into 1.
+
+`ghactivity verify --stored-only [--repo OWNER/NAME]... [--report PATH]` runs the head check, the
+lock check, and the child-count checks, and nothing else: it opens no source, sends no request to
+GitHub, and needs no `GITHUB_TOKEN`, so it compares nothing with GitHub and reports no class. It
+exists so that a caller can run the full verify, which indexes every repository again, less often
+than the sync.
+
+- It exits 0 when every stored total equals its child rows and 2 on a mismatch. It never starts,
+  and exits 1, for the causes above that need no request.
+- `--exact` and `--max-minutes` do not apply and are refused as usage errors (exit 1).
+- Without `--repo` it checks every stored repository. With `--repo` it checks the tracked stored
+  repository each entry names, ignoring case: it resolves nothing, so it knows a repository only
+  by the name it is stored under. An entry that names none (one never synced, one a sync marked
+  untracked, or one GitHub renamed, which is stored under its new name) is reported as
+  unverified and makes the exit 2.
+- The summary says that only the stored checks ran, and the report holds `"mode": "stored_only"`,
+  every class at zero, and no repository except an unverified `--repo` entry.
 
 ### Code Quality
 
@@ -277,7 +352,7 @@ Settings (repository Settings, Secrets and variables, Actions):
 | Name | Kind | Meaning |
 |------|------|---------|
 | `SYNC_ENABLED` | variable | `true` (in any case) turns on the hourly schedule; anything else and scheduled runs do nothing |
-| `SYNC_INTERVAL_HOURS` | variable | Hours between syncs, 1 to 168 (default 2); a run 30 minutes early still counts. The dashboard warns when its data is more than 8 hours old, so above about 3 hours raise its `staleAfterHours` too |
+| `SYNC_INTERVAL_HOURS` | variable | Hours between syncs, 1 to 168 (default 2); a run 30 minutes early still counts |
 | `AMPLIFY_WEBHOOK_URL` | secret | The Amplify incoming webhook for the dashboard's `main` branch; a run that replaces the dashboard's copy fails without it |
 
 A manual run (Actions, sync, Run workflow) always syncs, publishes only from `main`, and takes
@@ -305,7 +380,8 @@ published nothing; the `check` step lists why a copy was held.
 
 When the dashboard's copy is held, the `check` step's `dashboard copy held:` lines name each
 repository and its outcome. Every repository the sync covers can hold it, the 10 the dashboard
-does not show included, and the dashboard warns once its data is 8 hours old.
+does not show included. The dashboard carries no stale-data warning (redesign plan D43): a held
+copy shows here, as a red run.
 
 - A failed item (`complete, with failed items`) is retried by the next run. If it fails the same
   way every run, add a `[sync].accepted_failures` entry for it to `tracking.toml` and merge it to
@@ -390,14 +466,15 @@ src/github_activity_db/
 ├── cli/
 │   ├── app.py           # Typer application, global flags, exit codes
 │   ├── common.py        # Shared helpers (consoles, token, repository argument)
-│   └── github.py        # `github rate-limit` and `github test`
+│   ├── github.py        # `github rate-limit` and `github test`
+│   └── sync.py          # `sync` and `verify`
 ├── db/
 │   ├── engine.py        # Async engine and sessions
 │   ├── models.py        # SQLAlchemy models of the head schema
 │   ├── schema.py        # SCHEMA_VERSION and the migration revision ids
 │   └── types.py         # UtcDateTime
 ├── source/              # GitHub source layer: the only package that imports githubkit
-└── sync/                # Snapshot reader, planner, deletions, writer, run records, and the engine
+└── sync/                # Snapshot reader, planner, deletions, writer, run records, the engine, and verify
 
 alembic/
 ├── env.py               # One transaction per upgrade; refusals (docs/database.md)
@@ -407,7 +484,7 @@ tests/
 ├── conftest.py          # Session template database built by `alembic upgrade head`
 ├── db/                  # Migrations, schema comparison, views, timestamp type, tracked file
 ├── source/              # Source layer against recorded GitHub responses
-├── sync/                # Planner, deletions, and writer over seeded databases; the engine over the scenario model
+├── sync/                # Planner, deletions, and writer over seeded databases; the engine and verify over the scenario model
 ├── fixtures/history/    # Repository files as earlier commits hold them
 ├── fixtures/source/     # Recorded and synthetic GitHub responses
 ├── data_dictionary.py   # Reader for docs/data-dictionary.md

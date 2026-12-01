@@ -332,9 +332,7 @@ def _plan_repository(
                     )
                 )
                 continue
-        if row is not None and (
-            row.is_draft != entry.is_draft or row.author_association != entry.author_association
-        ):
+        if row is not None and in_place_differences(entry, row):
             updates.append(
                 InPlaceUpdate(
                     repository_github_id=repository.github_id,
@@ -356,6 +354,18 @@ def _plan_repository(
             numbers=frozenset(covered_numbers),
         ),
     )
+
+
+def in_place_differences(entry: IndexedPullRequest, row: StoredPullRequest) -> frozenset[str]:
+    """The stored columns step 3 updates in place whose index value differs from the stored
+    one: ``is_draft``, ``author_association``. The planner updates a row that has any; verify
+    reports each (plan 5.4)."""
+    differing: set[str] = set()
+    if row.is_draft != entry.is_draft:
+        differing.add("is_draft")
+    if row.author_association != entry.author_association:
+        differing.add("author_association")
+    return frozenset(differing)
 
 
 def _planner_failure(

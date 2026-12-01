@@ -127,6 +127,7 @@ def main(
 
 app.add_typer(github_cmd.app, name="github")
 app.command("sync")(sync_cmd.sync)
+app.command("verify")(sync_cmd.verify)
 
 
 if __name__ == "__main__":
