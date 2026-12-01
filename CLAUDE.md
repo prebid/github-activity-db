@@ -107,7 +107,8 @@ model in source, and `scripts/check_junit.py --same-as` compares two runs of the
   `SYNC_ENABLED` is `true`, saves each run that closes with exit 0 or 2, from `main`, as
   `state-<UTC time>.db.gz` on release `db`, and
   replaces `dashboard-v2.db.gz` and starts the dashboard's Amplify build when every repository
-  succeeded; `scripts/scheduled_sync.py` holds its file-reading steps. No migration may refuse a
+  succeeded and verify passed (D44, below); `scripts/scheduled_sync.py` holds its file-reading
+  steps. No migration may refuse a
   file that holds rows (5.1, gap 110): published snapshots hold them. Only the workflow's own
   token reads what is published; never upload a file a member's token synced (it would publish
   private organization memberships through `author_association`)
@@ -122,6 +123,14 @@ model in source, and `scripts/check_junit.py --same-as` compares two runs of the
   and the child-count checks alone: no source is opened, no request is sent, and no token is
   needed; it exits 0, or 2 on a mismatch or a `--repo` entry no tracked stored repository is
   named like, and refuses `--exact` and `--max-minutes`
+- Verify as a gate on the dashboard's copy (D44), in the scheduled sync's `sync` job, which
+  cannot write: `verify --stored-only` on every run that is due and no dry run, and the full
+  `verify --max-minutes 15` (not `--exact`) once a day, in a run that would otherwise replace the
+  copy, when `scripts/scheduled_sync.py verify-due` says so: no passed one on record, a failed
+  one since, 28 hours since the last passed one, or 20 hours and a run that started 02:00 up to
+  06:00 UTC. The record is the workflow artifacts `verified` and `verify-failed` (30 days), read
+  by `verify-record`; one that cannot be read makes the verify due. A check that fails holds the
+  copy and turns the run red, and the state snapshot is still published
 
 **Not implemented yet:** D37 in the sync (Step 3b-2a-3, D38), the REST sampler (Step 3b-2b-1),
 the rest of `verify` (Step 3b-2b-2: the timeline lookup, 5.4's reads for each repository, an

@@ -177,7 +177,9 @@ that cannot be written at exit turns an exit 0 or 2 into 1.
 lock check, and the child-count checks, and nothing else: it opens no source, sends no request to
 GitHub, and needs no `GITHUB_TOKEN`, so it compares nothing with GitHub and reports no class. It
 exists so that a caller can run the full verify, which indexes every repository again, less often
-than the sync.
+than the sync. The scheduled sync is that caller: it runs the stored checks on every run and the
+full verify once a day, as a gate on the dashboard's copy (redesign plan D44; "Scheduled Sync"
+below).
 
 - It exits 0 when every stored total equals its child rows and 2 on a mismatch. It never starts,
   and exits 1, for the causes above that need no request.
@@ -340,7 +342,8 @@ scheduled sync"). It keeps release `db` current for the dashboard:
   decides what to delete from the release itself, never from the sync job's output.
 - `dashboard-v2.db.gz`: the dashboard's copy, replaced only when every synced repository succeeded
   (`complete`, with no item failure outside `accepted_failures`), no tracked repository was left
-  unsynced, and the schema version is 2. The dashboard's Amplify build downloads it.
+  unsynced, the schema version is 2, and verify passed ("Verify in the scheduled sync" below). The
+  dashboard's Amplify build downloads it.
 
 From D41's rebuild on (the redesign plan's Step 6, "Interim scheduled sync", rollout steps 1-2),
 everything on the release is read with the workflow's own token, so `author_association` is the
@@ -376,9 +379,10 @@ To roll back:
 4. Set `SYNC_ENABLED` back to `true`.
 
 The `report` job is red when a run that was due exited 2, held the dashboard's copy, or
-published nothing; the `check` step lists why a copy was held.
+published nothing. When the copy was held, its message names the step of the `sync` job to read:
+the check step, the stored checks step, or the verify step.
 
-When the dashboard's copy is held, the `check` step's `dashboard copy held:` lines name each
+When the check step holds the dashboard's copy, its `dashboard copy held:` lines name each
 repository and its outcome. Every repository the sync covers can hold it, the 10 the dashboard
 does not show included. The dashboard carries no stale-data warning (redesign plan D43): a held
 copy shows here, as a red run.
@@ -392,6 +396,76 @@ copy shows here, as a red run.
 - `failed` or `never synced` for one repository, or `stored and tracked, not synced by this run`,
   needs the run's log: a renamed repository, for example, holds the copy until `tracking.toml`
   names it.
+
+#### Verify in the scheduled sync
+
+Verify gates the dashboard's copy, never the state snapshot (redesign plan D44): a check that
+fails holds the copy for that run and turns the run red, and the state is still saved and
+published, because the sync's progress is real. Both parts run in the `sync` job, which cannot
+write to the repository; a dry run and a run that is not due run neither.
+
+- **The stored checks**, on every run: `ghactivity verify --stored-only` (about a second, no
+  request, no token).
+- **The full verify**, once a day: `ghactivity verify --max-minutes 15`, without `--exact`, with
+  the sync's token and configuration (about 360 GraphQL points and 4 minutes on 2026-12-01). It
+  runs only in a run that would otherwise replace the dashboard's copy (the check step and the
+  stored checks passed), and only when it is due.
+
+The step "Is the full verify due" prints `verify=true` or `verify=false` and the rule that
+decided, read at the run's start:
+
+| `reason` | Verify | Meaning |
+|----------|--------|---------|
+| `no_passed_record` | due | No full verify that passed is on record, or the record could not be read (the step before warns) |
+| `failed_since_passed` | due | A full verify failed after the last one that passed |
+| `28_hours_since_passed` | due | The last one that passed is 28 hours old or more |
+| `20_hours_since_passed_at_night` | due | It is 20 hours old or more, and the run started in the night window, 02:00 up to 06:00 UTC |
+| `record_after_now` | due | The record is dated after the run's start, so its age cannot be read |
+| `under_20_hours_since_passed` | not due | It is less than 20 hours old |
+| `outside_the_night_window` | not due | It is 20 hours old or more and less than 28, and the run started outside the window |
+
+The night window is `VERIFY_NIGHT_START_HOUR` and `VERIFY_NIGHT_HOURS` in the workflow's `env:`:
+the four hours with the least pull request activity in the tracked repositories (D44).
+
+The record is the runs' artifacts, kept 30 days: a full verify that passed leaves the artifact
+`verified`, and one that failed leaves `verify-failed`, each holding its report, `verify.json`.
+A run reads the newest of each that comes from a run on this repository's `main`, so a manual
+run from another branch can run the full verify, and its artifact changes nothing; nor does an
+artifact of either name that a pull request's workflow uploads, a fork's `main` included.
+
+When the stored checks hold the copy (`see the stored checks step`):
+
+- Exit 2 is a child-count mismatch: a stored total that differs from its stored child rows. The
+  step's log lists each one (`Child count <check>: <repository>#<number>: rows N, <total> M`).
+  The checks run again on every run, so the copy stays held until the stored rows agree again;
+  a sync that hydrates the item rewrites its child rows and totals.
+- Exit 1 means the checks never started (for example, the file is not at the migration head, or
+  a sync run still holds the lock) or their report could not be written; the step's log says
+  which.
+
+When the full verify holds the copy (`see the verify step`):
+
+1. Read the report. On the run's page, download the artifact `verify-failed`, or:
+
+   ```bash
+   gh run download RUN_ID --repo prebid/github-activity-db --name verify-failed --dir verify-failed
+   ```
+
+   In `verify.json`, `exit_code` is verify's exit and `failing` names what failed it: classes,
+   `child_counts`, or `unverified`. `classes.<class>.items` lists the pull requests of a class
+   by repository, `unverified` each repository verify could not check with its reason, and
+   `child_counts.<check>.mismatches` each mismatch. `"complete": false` with a `reason` is a
+   verify that stopped early (exit 1): `timeout: the --max-minutes deadline was reached`, or a
+   fatal error. A `no-report.txt` in place of `verify.json` is a verify that never started; the
+   Verify step's log says why. "Verify" above explains each class.
+2. Nothing needs re-running: after a failure the full verify is due on the next run that would
+   replace the copy, at any hour, and on every such run until one passes. `unchecked` items (a
+   closing link or draft state GitHub changed without moving `updatedAt`) clear once a sync
+   stores the change. A failure that repeats with the same items needs the cause fixed first.
+3. To have the copy sooner, start a manual run from `main` (Actions, sync, Run workflow). "Re-run
+   failed jobs" on the red run re-runs only `report`, which fails again.
+
+A manual run does not force the full verify: it runs when the rule says it is due.
 
 Rebuilding from an empty database (done once, in D41's rollout, and again only if every state
 snapshot must be replaced):
@@ -420,6 +494,12 @@ uv run python scripts/scheduled_sync.py public-config --skip prebid/prebid-agent
 # check takes every repository the run synced, as public-config printed them:
 uv run python scripts/scheduled_sync.py check work/activity.db --after-run 1 --sync-exit 0 --dashboard-version 2 $(printf -- '--repo %s ' prebid/go-gdpr prebid/openrtb)
 mkdir -p out && uv run python scripts/scheduled_sync.py snapshot work/activity.db out/state-20261108T141700Z.db.gz
+# The verify gate: the stored checks, then the record of the full verify and whether it is due.
+DATABASE_URL=sqlite+aiosqlite:///./work/activity.db uv run ghactivity verify --stored-only --report verify-stored.json
+gh api --paginate --slurp "repos/prebid/github-activity-db/actions/artifacts?name=verified&per_page=100" > verified.json
+gh api --paginate --slurp "repos/prebid/github-activity-db/actions/artifacts?name=verify-failed&per_page=100" > verify-failed.json
+uv run python scripts/scheduled_sync.py verify-record --passed verified.json --failed verify-failed.json
+uv run python scripts/scheduled_sync.py verify-due --last-passed 2026-11-30T03:31:07Z --last-failed "" --now 2026-12-01T03:17:00Z --night-start-hour 2 --night-hours 4
 ```
 
 ## Project Configuration
