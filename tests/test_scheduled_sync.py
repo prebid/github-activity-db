@@ -1,8 +1,10 @@
-"""scripts/scheduled_sync.py, the steps of the scheduled sync that read files (redesign plan D41).
+"""scripts/scheduled_sync.py, the steps of the scheduled sync that read files (redesign plan D41,
+D44).
 
-Inputs are what D39 allows: tracking.toml files and GitHub release responses the test writes,
-databases the migrations built, with valid rows written through ``tests/db/seed.py``, and times
-given on the command line (D40: the script reads no clock).
+Inputs are what D39 allows: tracking.toml files, GitHub release responses, and GitHub's lists of
+workflow artifacts the test writes, databases the migrations built, with valid rows written
+through ``tests/db/seed.py``, and times given on the command line (D40: the script reads no
+clock).
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -661,3 +663,553 @@ def test_snapshot_refuses_a_missing_database_and_writes_nothing(tmp_path: Path) 
     out = tmp_path / "state-20261108T141700Z.db.gz"
     _refused(_script("snapshot", missing, out), f"{missing}: no such database file")
     assert sorted(path.name for path in tmp_path.iterdir()) == []
+
+
+# verify-record ----------------------------------------------------------------------------------
+
+
+REPOSITORY_ID, FORK_ID = 1117043312, 1117049999
+
+
+def _artifact(
+    name: str,
+    created_at: object,
+    *,
+    branch: str | None = "main",
+    expired: bool = False,
+    head: int = REPOSITORY_ID,
+) -> dict[str, object]:
+    """One artifact as GitHub's list of a repository's artifacts gives it, with the fields the
+    script reads; ``branch`` None is an artifact GitHub lists without its run, and ``head`` the
+    repository its run's commit is in, a fork's for a pull request from one."""
+    run = {
+        "id": 2,
+        "repository_id": REPOSITORY_ID,
+        "head_repository_id": head,
+        "head_branch": branch,
+        "head_sha": "328faa0536e6fef19753d9d91dc96a9931694ce3",
+    }
+    return {
+        "id": 1,
+        "name": name,
+        "size_in_bytes": 2048,
+        "expired": expired,
+        "created_at": created_at,
+        "expires_at": "2026-12-30T03:31:00Z",
+        "workflow_run": None if branch is None else run,
+    }
+
+
+def _page(*artifacts: object) -> dict[str, object]:
+    return {"total_count": len(artifacts), "artifacts": list(artifacts)}
+
+
+def _record(tmp_path: Path, passed: object, failed: object) -> subprocess.CompletedProcess[str]:
+    """``verify-record`` on the two answers: each a list of pages, as ``gh api --paginate
+    --slurp`` gives them, or whatever else the test writes."""
+    paths = []
+    for name, answer in (("verified", passed), ("verify-failed", failed)):
+        path = tmp_path / f"artifacts-{name}.json"
+        path.write_text(answer if isinstance(answer, str) else json.dumps(answer))
+        paths.append(path)
+    return _script("verify-record", "--passed", paths[0], "--failed", paths[1])
+
+
+def _read(result: subprocess.CompletedProcess[str]) -> tuple[int, str, list[str]]:
+    return result.returncode, result.stderr, result.stdout.splitlines()
+
+
+def test_verify_record_is_empty_when_no_artifact_has_either_name(tmp_path: Path) -> None:
+    assert _read(_record(tmp_path, [_page()], [_page()])) == (
+        0,
+        "",
+        ["last_passed=", "last_failed=", "passed_records=0", "failed_records=0"],
+    )
+
+
+def test_verify_record_picks_the_newest_of_each_name_whatever_the_order(tmp_path: Path) -> None:
+    """Four passed and three failed, over two pages each; the newest is neither first nor last."""
+    passed = [
+        _page(
+            _artifact("verified", "2026-11-27T03:31:00Z"),
+            _artifact("verified", "2026-11-29T03:31:00Z"),
+        ),
+        _page(
+            _artifact("verified", "2026-11-30T03:31:07Z"),
+            _artifact("verified", "2026-11-28T03:31:00Z"),
+        ),
+    ]
+    failed = [
+        _page(_artifact("verify-failed", "2026-11-12T03:40:00Z")),
+        _page(
+            _artifact("verify-failed", "2026-11-29T23:40:59Z"),
+            _artifact("verify-failed", "2026-11-03T03:40:00Z"),
+        ),
+    ]
+    assert _read(_record(tmp_path, passed, failed)) == (
+        0,
+        "",
+        [
+            "last_passed=2026-11-30T03:31:07Z",
+            "last_failed=2026-11-29T23:40:59Z",
+            "passed_records=4",
+            "failed_records=3",
+        ],
+    )
+
+
+def test_verify_record_passes_over_expired_artifacts_and_other_branches(tmp_path: Path) -> None:
+    """Each artifact passed over is newer than the one that counts. A pull request from a fork's
+    own ``main`` has the head branch ``main`` too; its run's head repository is the fork."""
+    passed = [
+        _page(
+            _artifact("verified", "2026-11-30T03:31:00Z", expired=True),
+            _artifact("verified", "2026-11-30T09:31:00Z", branch="feature/sync-verify-gate"),
+            _artifact("verified", "2026-11-30T10:31:00Z", branch=None),
+            _artifact("verified", "2026-11-30T11:31:00Z", head=FORK_ID),
+            _artifact("verified", "2026-11-01T03:31:00Z"),
+            # GitHub's schema allows an artifact without its times; one that does not count
+            # needs none.
+            _artifact("verified", None, expired=True),
+        )
+    ]
+    failed = [
+        _page(
+            _artifact("verify-failed", "2026-11-30T03:40:00Z", branch="main-2"),
+            _artifact("verify-failed", "2026-11-30T04:40:00Z", expired=True),
+            _artifact("verify-failed", "2026-11-30T05:40:00Z", head=FORK_ID),
+        )
+    ]
+    assert _read(_record(tmp_path, passed, failed)) == (
+        0,
+        "",
+        [
+            "last_passed=2026-11-01T03:31:00Z",
+            "last_failed=",
+            "passed_records=1",
+            "failed_records=0",
+        ],
+    )
+
+
+def test_verify_record_counts_only_the_name_each_answer_was_asked_for(tmp_path: Path) -> None:
+    """An answer that lists other artifacts (the request's name filter not applied, or the two
+    answers exchanged) gives no record of them: a run's snapshot is never a passed verify."""
+    everything = [
+        _page(
+            _artifact("snapshot", "2026-11-30T12:00:00Z"),
+            _artifact("verified", "2026-11-29T03:31:00Z"),
+            _artifact("verify-failed", "2026-11-30T03:40:00Z"),
+        )
+    ]
+    assert _read(_record(tmp_path, everything, everything)) == (
+        0,
+        "",
+        [
+            "last_passed=2026-11-29T03:31:00Z",
+            "last_failed=2026-11-30T03:40:00Z",
+            "passed_records=1",
+            "failed_records=1",
+        ],
+    )
+    exchanged = _record(
+        tmp_path,
+        [_page(_artifact("verify-failed", "2026-11-30T03:40:00Z"))],
+        [_page(_artifact("verified", "2026-11-29T03:31:00Z"))],
+    )
+    assert _read(exchanged) == (
+        0,
+        "",
+        ["last_passed=", "last_failed=", "passed_records=0", "failed_records=0"],
+    )
+
+
+def test_verify_record_reads_one_page_given_without_the_outer_list(tmp_path: Path) -> None:
+    """GitHub's own answer to one request, as ``gh api`` prints it without ``--slurp``."""
+    result = _record(
+        tmp_path,
+        _page(_artifact("verified", "2026-11-30T03:31:07Z")),
+        _page(_artifact("verify-failed", "2026-11-12T03:40:00Z")),
+    )
+    assert _read(result) == (
+        0,
+        "",
+        [
+            "last_passed=2026-11-30T03:31:07Z",
+            "last_failed=2026-11-12T03:40:00Z",
+            "passed_records=1",
+            "failed_records=1",
+        ],
+    )
+
+
+GOOD = [_page(_artifact("verified", "2026-11-30T03:31:07Z"))]
+
+
+def _not_json(text: str) -> str:
+    with pytest.raises(json.JSONDecodeError) as raised:
+        json.loads(text)
+    return str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        pytest.param(
+            {"message": "Not Found", "status": "404"},
+            "the artifacts response has no artifacts list",
+            id="an error body",
+        ),
+        pytest.param([], "the artifacts response holds no page", id="no page"),
+        pytest.param(
+            [_page(), "next"],
+            "the artifacts response has no artifacts list",
+            id="a page that is not an object",
+        ),
+        pytest.param(
+            [{"total_count": 1, "artifacts": {"name": "verified"}}],
+            "the artifacts response has no artifacts list",
+            id="artifacts that are not a list",
+        ),
+        pytest.param(
+            [_page("verified")],
+            "the artifacts response lists an artifact without a name",
+            id="an artifact that is not an object",
+        ),
+        pytest.param(
+            [_page({"created_at": "2026-11-30T03:31:07Z", "expired": False})],
+            "the artifacts response lists an artifact without a name",
+            id="an artifact without a name",
+        ),
+        pytest.param(
+            [_page({**_artifact("verified", "2026-11-30T03:31:07Z"), "expired": "false"})],
+            "a verified artifact does not say whether it expired or which run made it",
+            id="expired is not true or false",
+        ),
+        pytest.param(
+            [_page({**_artifact("verified", "2026-11-30T03:31:07Z"), "workflow_run": "main"})],
+            "a verified artifact does not say whether it expired or which run made it",
+            id="the run is not an object",
+        ),
+        pytest.param(
+            [
+                _page(
+                    {
+                        **_artifact("verified", "2026-11-30T03:31:07Z"),
+                        "workflow_run": {"id": 2, "head_branch": "main"},
+                    }
+                )
+            ],
+            "a verified artifact does not say which repository its run is from",
+            id="a run on main without its repositories",
+        ),
+        pytest.param(
+            [_page(_artifact("verified", None))],
+            "a verified artifact's created_at is not UTC like 2026-11-08T14:17:00Z: None",
+            id="an artifact that counts has no created_at",
+        ),
+        pytest.param(
+            [_page(_artifact("verified", "2026-11-30T03:31:07+00:00"))],
+            "a verified artifact's created_at is not UTC like 2026-11-08T14:17:00Z: "
+            "'2026-11-30T03:31:07+00:00'",
+            id="created_at in another form",
+        ),
+    ],
+)
+def test_verify_record_refuses_an_answer_it_cannot_read(
+    tmp_path: Path, answer: object, reason: str
+) -> None:
+    """The answer beside it reads on its own, so the malformed one is what is refused."""
+    _refused(_record(tmp_path, answer, [_page()]), reason)
+    assert _read(_record(tmp_path, GOOD, [_page()])) == (
+        0,
+        "",
+        [
+            "last_passed=2026-11-30T03:31:07Z",
+            "last_failed=",
+            "passed_records=1",
+            "failed_records=0",
+        ],
+    )
+
+
+def test_verify_record_refuses_a_malformed_failed_answer_beside_a_good_passed_one(
+    tmp_path: Path,
+) -> None:
+    """A passed verify alone is no record: a newer failure may be what could not be read."""
+    failed = [_page({**_artifact("verify-failed", "2026-11-30T03:40:00Z"), "expired": None})]
+    _refused(
+        _record(tmp_path, GOOD, failed),
+        "a verify-failed artifact does not say whether it expired or which run made it",
+    )
+
+
+def test_verify_record_refuses_an_answer_that_is_not_json_or_is_missing(tmp_path: Path) -> None:
+    _refused(
+        _record(tmp_path, "<html>", [_page()]),
+        f"cannot read the verified artifacts response: {_not_json('<html>')}",
+    )
+    _refused(
+        _record(tmp_path, GOOD, ""),
+        f"cannot read the verify-failed artifacts response: {_not_json('')}",
+    )
+    missing = tmp_path / "absent.json"
+    with pytest.raises(FileNotFoundError) as raised:
+        missing.read_text()
+    _refused(
+        _script("verify-record", "--passed", missing, "--failed", missing),
+        f"cannot read the verified artifacts response: {raised.value}",
+    )
+
+
+# verify-due -------------------------------------------------------------------------------------
+
+
+def _workflow_night_window() -> tuple[str, str]:
+    """The night window sync.yml gives the due rule: its start hour and its length in hours."""
+    values = {}
+    for line in WORKFLOW.read_text().splitlines():
+        for key in ("VERIFY_NIGHT_START_HOUR", "VERIFY_NIGHT_HOURS"):
+            if line.startswith(f"  {key}: "):
+                values[key] = line.removeprefix(f"  {key}: ").strip('"')
+    return values["VERIFY_NIGHT_START_HOUR"], values["VERIFY_NIGHT_HOURS"]
+
+
+def _verify_due(
+    passed: str, failed: str, now: str, window: tuple[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    start, hours = window or _workflow_night_window()
+    return _script(
+        "verify-due",
+        "--last-passed",
+        passed,
+        "--last-failed",
+        failed,
+        "--now",
+        now,
+        "--night-start-hour",
+        start,
+        "--night-hours",
+        hours,
+    )
+
+
+def test_the_workflows_night_window_is_02_00_up_to_06_00_utc() -> None:
+    """D44's window, which the cases below use: its first and last minute and the two beside
+    them, each 20 hours or more and less than 28 after the last passed verify."""
+    assert _workflow_night_window() == ("2", "4")
+    passed = "2026-11-30T05:30:00Z"
+    answers = [
+        _verify_due(passed, "", now).stdout.splitlines()
+        for now in (
+            "2026-12-01T01:59:59Z",
+            "2026-12-01T02:00:00Z",
+            "2026-12-01T05:59:59Z",
+            "2026-12-01T06:00:00Z",
+        )
+    ]
+    night = ["verify=true", "reason=20_hours_since_passed_at_night"]
+    day = ["verify=false", "reason=outside_the_night_window"]
+    assert answers == [day, night, night, day]
+
+
+@pytest.mark.parametrize(
+    ("passed", "failed", "now", "verify", "reason"),
+    [
+        pytest.param("", "", "2026-12-01T12:00:00Z", "true", "no_passed_record", id="no record"),
+        pytest.param(
+            "",
+            "2026-11-30T03:40:00Z",
+            "2026-12-01T12:00:00Z",
+            "true",
+            "no_passed_record",
+            id="only a failed verify on record",
+        ),
+        # 20 hours, in the night window (now is its first second).
+        pytest.param(
+            "2026-11-30T06:00:00Z",
+            "",
+            "2026-12-01T02:00:00Z",
+            "true",
+            "20_hours_since_passed_at_night",
+            id="exactly 20 hours, at night",
+        ),
+        pytest.param(
+            "2026-11-30T06:00:01Z",
+            "",
+            "2026-12-01T02:00:00Z",
+            "false",
+            "under_20_hours_since_passed",
+            id="a second short of 20 hours, at night",
+        ),
+        # 20 hours, outside the window.
+        pytest.param(
+            "2026-11-30T14:00:00Z",
+            "",
+            "2026-12-01T10:00:00Z",
+            "false",
+            "outside_the_night_window",
+            id="exactly 20 hours, by day",
+        ),
+        pytest.param(
+            "2026-11-30T14:00:01Z",
+            "",
+            "2026-12-01T10:00:00Z",
+            "false",
+            "under_20_hours_since_passed",
+            id="a second short of 20 hours, by day",
+        ),
+        # 28 hours, at any hour.
+        pytest.param(
+            "2026-11-30T06:00:01Z",
+            "",
+            "2026-12-01T10:00:00Z",
+            "false",
+            "outside_the_night_window",
+            id="a second short of 28 hours, by day",
+        ),
+        pytest.param(
+            "2026-11-30T06:00:00Z",
+            "",
+            "2026-12-01T10:00:00Z",
+            "true",
+            "28_hours_since_passed",
+            id="exactly 28 hours, by day",
+        ),
+        pytest.param(
+            "2026-11-29T23:00:00Z",
+            "",
+            "2026-12-01T03:00:00Z",
+            "true",
+            "28_hours_since_passed",
+            id="28 hours, at night",
+        ),
+        # A failed verify on record, beside a passed one too recent to be due by its age.
+        pytest.param(
+            "2026-12-01T03:30:00Z",
+            "2026-12-01T03:30:01Z",
+            "2026-12-01T07:17:00Z",
+            "true",
+            "failed_since_passed",
+            id="failed a second after the last passed one",
+        ),
+        pytest.param(
+            "2026-12-01T03:30:00Z",
+            "2026-12-01T03:30:00Z",
+            "2026-12-01T07:17:00Z",
+            "false",
+            "under_20_hours_since_passed",
+            id="failed in the same second: not newer",
+        ),
+        pytest.param(
+            "2026-12-01T03:30:00Z",
+            "2026-11-30T23:30:00Z",
+            "2026-12-01T07:17:00Z",
+            "false",
+            "under_20_hours_since_passed",
+            id="failed before the last passed one",
+        ),
+        pytest.param(
+            "2026-11-30T05:30:00Z",
+            "2026-11-29T05:30:00Z",
+            "2026-12-01T03:17:00Z",
+            "true",
+            "20_hours_since_passed_at_night",
+            id="an older failure leaves the age rule",
+        ),
+        # A record dated after now is never a reason to put the verify off.
+        pytest.param(
+            "2026-12-01T07:17:00Z",
+            "",
+            "2026-12-01T07:17:00Z",
+            "false",
+            "under_20_hours_since_passed",
+            id="passed exactly now",
+        ),
+        pytest.param(
+            "2026-12-01T07:17:01Z",
+            "",
+            "2026-12-01T07:17:00Z",
+            "true",
+            "record_after_now",
+            id="passed a second after now",
+        ),
+        pytest.param(
+            "2026-12-01T03:30:00Z",
+            "2026-12-02T03:30:00Z",
+            "2026-12-01T07:17:00Z",
+            "true",
+            "record_after_now",
+            id="failed after now",
+        ),
+    ],
+)
+def test_verify_due_follows_the_record(
+    passed: str, failed: str, now: str, verify: str, reason: str
+) -> None:
+    result = _verify_due(passed, failed, now)
+    assert (result.returncode, result.stderr) == (0, "")
+    assert result.stdout.splitlines() == [f"verify={verify}", f"reason={reason}"]
+
+
+@pytest.mark.parametrize(
+    ("window", "now", "night"),
+    [
+        # 22:00 up to 02:00: the window a late start hour gives passes midnight.
+        pytest.param(("22", "4"), "2026-12-01T21:59:59Z", False, id="22-02: 21:59:59"),
+        pytest.param(("22", "4"), "2026-12-01T22:00:00Z", True, id="22-02: 22:00:00"),
+        pytest.param(("22", "4"), "2026-12-01T23:59:59Z", True, id="22-02: 23:59:59"),
+        pytest.param(("22", "4"), "2026-12-02T00:00:00Z", True, id="22-02: midnight"),
+        pytest.param(("22", "4"), "2026-12-02T01:59:59Z", True, id="22-02: 01:59:59"),
+        pytest.param(("22", "4"), "2026-12-02T02:00:00Z", False, id="22-02: 02:00:00"),
+        pytest.param(("23", "1"), "2026-12-01T23:59:59Z", True, id="23-00: 23:59:59"),
+        pytest.param(("23", "1"), "2026-12-02T00:00:00Z", False, id="23-00: midnight"),
+        pytest.param(("0", "1"), "2026-12-02T00:00:00Z", True, id="00-01: midnight"),
+        pytest.param(("0", "1"), "2026-12-02T01:00:00Z", False, id="00-01: 01:00:00"),
+        pytest.param(("02", "04"), "2026-12-02T05:59:59Z", True, id="02 and 04, zero-padded"),
+        pytest.param(("9", "24"), "2026-12-02T08:59:59Z", True, id="24 hours: every hour"),
+        pytest.param(("9", "24"), "2026-12-02T09:00:00Z", True, id="24 hours: its start"),
+    ],
+)
+def test_verify_due_reads_a_night_window_that_passes_midnight(
+    window: tuple[str, str], now: str, night: bool
+) -> None:
+    """The last passed verify is 24 hours before each ``now``: 20 or more and less than 28, so
+    the window alone decides."""
+    passed = datetime.strptime(now, "%Y-%m-%dT%H:%M:%SZ") - timedelta(hours=24)
+    result = _verify_due(passed.strftime("%Y-%m-%dT%H:%M:%SZ"), "", now, window)
+    assert (result.returncode, result.stderr) == (0, "")
+    assert result.stdout.splitlines() == (
+        ["verify=true", "reason=20_hours_since_passed_at_night"]
+        if night
+        else ["verify=false", "reason=outside_the_night_window"]
+    )
+
+
+@pytest.mark.parametrize("start", ["24", "-1", "", "2.5", "two", "002"])
+def test_verify_due_refuses_a_start_hour_outside_0_to_23(start: str) -> None:
+    result = _verify_due("", "", "2026-12-01T03:17:00Z", (start, "4"))
+    _refused(result, f"--night-start-hour must be a whole number from 0 to 23, not {start!r}")
+
+
+@pytest.mark.parametrize("hours", ["0", "25", "", "1.5", "four", "-4"])
+def test_verify_due_refuses_a_window_outside_1_to_24_whole_hours(hours: str) -> None:
+    result = _verify_due("", "", "2026-12-01T03:17:00Z", ("2", hours))
+    _refused(result, f"--night-hours must be a whole number from 1 to 24, not {hours!r}")
+
+
+@pytest.mark.parametrize(
+    "value", ["2026-11-30 03:31:00", "2026-11-30T03:31:00+00:00", "20261130T033100Z", "never"]
+)
+def test_verify_due_refuses_a_recorded_time_not_empty_or_in_utc_z_form(value: str) -> None:
+    now = "2026-12-01T03:17:00Z"
+    for option, result in (
+        ("--last-passed", _verify_due(value, "", now)),
+        ("--last-failed", _verify_due("2026-11-30T03:31:00Z", value, now)),
+    ):
+        _refused(result, f"{option} must be empty or UTC like 2026-11-08T14:17:00Z, not {value!r}")
+
+
+@pytest.mark.parametrize("now", ["", "20261201T031700Z", "2026-12-01T03:17:00"])
+def test_verify_due_refuses_a_now_not_in_utc_z_form(now: str) -> None:
+    _refused(_verify_due("", "", now), f"--now must be UTC like 2026-11-08T14:17:00Z, not {now!r}")
