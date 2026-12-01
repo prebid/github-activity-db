@@ -863,8 +863,8 @@ def test_the_gate_replaces_the_copy_only_when_every_gate_passed(
 STATE = "state-20261108T131712Z.db.gz"
 OLDER, NEWER = "state-20261103T121837Z.db.gz", "state-20261109T000000Z.db.gz"
 COPY = "dashboard-v2.db.gz"
-# Thirteen earlier snapshots, oldest first: with STATE, one more than KEEP_STATES (12) plus one.
-PAST = [f"state-202610{day}T101700Z.db.gz" for day in range(17, 30)]
+# Seven earlier snapshots, oldest first: with STATE, one more than KEEP_STATES (6) plus one.
+PAST = [f"state-202610{day}T101700Z.db.gz" for day in range(17, 24)]
 
 
 def _publish(runner: Runner, step: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -1039,8 +1039,8 @@ def test_pruning_keeps_the_newest_keep_states_snapshots(
     runner.assets([*((name, 11 + i) for i, name in enumerate(PAST)), (COPY, 30), (STATE, 31)])
     result = _publish(runner, "Prune old state snapshots", **env)
     assert result.returncode == 0, result.stderr
-    assert _workflow_env()["KEEP_STATES"] == "12"
-    # The 14 snapshots less the newest 12 (STATE and PAST[2:]): the two oldest, by id.
+    assert _workflow_env()["KEEP_STATES"] == "6"
+    # The 8 snapshots less the newest 6 (STATE and PAST[2:]): the two oldest, by id.
     assert _deleted(runner) == ["12", "11"]
     assert result.stdout.splitlines() == [f"deleted {PAST[1]}", f"deleted {PAST[0]}"]
     assert runner.names() == sorted([COPY, STATE, *PAST[2:]])
@@ -1075,7 +1075,7 @@ def test_pruning_deletes_nothing_until_this_runs_snapshot_is_uploaded(
         f"::warning::{STATE} is not listed as uploaded yet; nothing was pruned"
     ]
     assert (_deleted(runner), runner.names()) == ([], before)
-    assert len(before) == 13 + (1 if states else 0)
+    assert len(before) == 7 + (1 if states else 0)
 
 
 @pytest.mark.parametrize("keep", ["0", "x", "", "-1", "1.5"])
@@ -1701,7 +1701,7 @@ GATE: dict[str, Any] = {
             "if": "steps.save.outputs.saved == 'true'",
             "name": "snapshot",
             "path": "out/",
-            "retention-days": "7",
+            "retention-days": "1",
             "if-no-files-found": "error",
         },
     ],

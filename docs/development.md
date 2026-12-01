@@ -338,7 +338,7 @@ ruff and mypy run through `uv run --no-sync`, so hooks never change the environm
 scheduled sync"). It keeps release `db` current for the dashboard:
 
 - `state-<UTC time the run started>.db.gz`: the database after each run that closed with exit 0 or 2, the newest
-  12 kept. Each run starts from the newest; a release without one fails the run. The publish job
+  6 kept (D45). Each run starts from the newest; a release without one fails the run. The publish job
   decides what to delete from the release itself, never from the sync job's output.
 - `dashboard-v2.db.gz`: the dashboard's copy, replaced only when every synced repository succeeded
   (`complete`, with no item failure outside `accepted_failures`), no tracked repository was left

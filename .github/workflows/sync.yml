@@ -45,7 +45,8 @@ concurrency:
 
 env:
   RELEASE: db
-  KEEP_STATES: "12"
+  # D45: six state snapshots, a day of rollback at the 4-hour interval.
+  KEEP_STATES: "6"
   # The schema version the dashboard reads (db/schema.py SCHEMA_VERSION); its copy is named after it.
   DASHBOARD_VERSION: "2"
   # D41 Phase 1: the workflow's own token reads public repositories only, so the sync runs on a
@@ -341,7 +342,8 @@ jobs:
         with:
           name: snapshot
           path: out/
-          retention-days: 7
+          # D45: the publish job reads it minutes later; a day leaves time to re-run a publish.
+          retention-days: 1
           if-no-files-found: error
           # A re-run of this job replaces the artifact its earlier attempt uploaded.
           overwrite: true
