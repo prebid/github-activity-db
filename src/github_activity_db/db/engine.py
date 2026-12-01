@@ -37,8 +37,8 @@ def _apply_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) -> Non
     `PRAGMA journal_mode=DELETE`, makes every connection fail with "database is
     locked" while another process has the database open in WAL mode, or wait out
     the busy timeout under an exclusive lock. The journal mode is therefore left
-    as the file has it; D20 (rollback journal for the tracked file) is checked by
-    scripts/check_db_journal.py as a pre-commit hook and by a test.
+    as the file has it: the rollback journal, SQLite's default, in a file the
+    migrations build (D20).
 
     If a statement fails, the connection is closed before re-raising: SQLAlchemy
     does not close a connection whose connect listener raised, and the open

@@ -4,12 +4,7 @@
   connection.
 - Only SQLite is migrated, and only by a file path: SQLite URI filenames (``?uri=true``) are
   refused, because their parameters (``nolock``, ``immutable``, ``vfs``) can remove the locking
-  an upgrade relies on, and only SQLite reads the path a URI names. The tracked
-  ``github_activity.db`` is refused while D26 freezes it (gap 73): the connect listener asks
-  SQLite which file it opened, so no spelling of the path reaches it, and it also refuses any
-  file named ``github_activity.db``, such as another checkout's copy. A path of that name, or a
-  missing file the driver's path resolves to under that name, is refused before SQLite would
-  create it.
+  an upgrade relies on, and only SQLite reads the path a URI names.
 - Foreign keys are off while migrating: batch mode drops and recreates tables, and an enforced
   drop cascades into child rows. The connect listener, which runs before SQLAlchemy's own
   connect handling, sets the pragma, which has no effect inside a transaction, and refuses the
@@ -31,7 +26,7 @@
   ``user_version`` and the pragmas SQLAlchemy's reflection reads with an argument
   (``PRAGMAS_WITH_A_VALUE``), so a revision cannot turn off the journal, the CHECK constraints,
   or the view check below. No ``ATTACH``, temporary object (``TEMP`` or a ``temp.`` name), or
-  virtual table is allowed, so a revision writes no file the refusals did not see. While the
+  virtual table is allowed, so a revision writes no file but the database it migrates. While the
   upgrade is open the authorizer refuses every statement once no transaction is, which covers
   SQLite ending one by itself (``INSERT OR ROLLBACK``, ``RAISE(ROLLBACK)``). SQLite authorizes a
   statement when it prepares it, so the connection keeps no prepared statements: each execute is
@@ -55,22 +50,19 @@ bypass the listener and the transaction setup, and either would otherwise be ign
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from collections.abc import Callable, MutableMapping
 from logging.config import fileConfig
-from pathlib import Path
 
 from alembic import context
 from sqlalchemy import create_engine, event, pool
-from sqlalchemy.engine import URL, Connection, Engine, make_url
+from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.pool import ConnectionPoolEntry
 
 from github_activity_db.config import get_settings
 from github_activity_db.db.models import Base
 
 config = context.config
-TRACKED_DATABASE = Path(__file__).resolve().parents[1] / "github_activity.db"
 # Key in the connection record's info: which transaction statement env.py allows next.
 TRANSACTION_STATE = "migration_transaction"
 ALLOWED_TRANSACTION_STATEMENTS = {
@@ -137,52 +129,6 @@ def database_url() -> URL:
     return url.set(drivername="sqlite+pysqlite")
 
 
-def refusal(path: str, checked: str) -> str:
-    return (
-        f"refusing to migrate {path} ({checked}): the tracked github_activity.db keeps its "
-        "pre-Step-3 content (D26), and no other file of that name is migrated. Set DATABASE_URL "
-        "to another file, for example sqlite+aiosqlite:///./github_activity.local.db"
-    )
-
-
-def refuse_creating_a_tracked_file(engine: Engine) -> None:
-    """Refuse the file the driver will open when it is named ``github_activity.db``, or is
-    missing and its path resolves to that name, before SQLite would create it.
-
-    The dialect gives the file the driver opens (``os.path.abspath`` of the URL's path, which
-    drops ``..`` as text), and opening a missing file creates it where that path's symlinks
-    lead. refuse_tracked_file decides for a file that exists.
-    """
-    (filename, *_), _options = engine.dialect.create_connect_args(engine.url)
-    if filename == ":memory:":
-        return
-    path = Path(filename)
-    names = {path.name}
-    if not path.exists():
-        names.add(Path(os.path.realpath(path)).name)
-    if TRACKED_DATABASE.name in {name.lower() for name in names}:
-        raise MigrationRefused(refusal(filename, "checked before connecting"))
-
-
-def refuse_tracked_file(dbapi_connection: sqlite3.Connection) -> None:
-    """Refuse the file SQLite opened when it is the tracked database or carries its name.
-
-    Asking SQLite covers every spelling of the path (relative, ``..``, symlinks), and
-    ``samefile`` a hard link; the name covers another checkout's tracked file.
-    """
-    (opened,) = [
-        row[2] for row in dbapi_connection.execute("PRAGMA database_list") if row[1] == "main"
-    ]
-    if not opened:  # an in-memory or temporary database
-        return
-    real = Path(os.path.realpath(opened))
-    tracked = real.name.lower() == TRACKED_DATABASE.name or (
-        TRACKED_DATABASE.exists() and real.samefile(TRACKED_DATABASE)
-    )
-    if tracked:
-        raise MigrationRefused(refusal(opened, "the file SQLite opened"))
-
-
 def transaction_guard(
     dbapi_connection: sqlite3.Connection, info: MutableMapping[str, object]
 ) -> Callable[..., int]:
@@ -211,13 +157,12 @@ def transaction_guard(
 
 
 def configure_connection(dbapi_connection: sqlite3.Connection, record: ConnectionPoolEntry) -> None:
-    """The tracked file refused, foreign keys off and checked, the transaction guard installed,
-    then the driver's transaction handling off.
+    """Foreign keys off and checked, the transaction guard installed, then the driver's
+    transaction handling off.
 
     SQLAlchemy does not close a connection whose connect listener raised, so this does.
     """
     try:
-        refuse_tracked_file(dbapi_connection)
         dbapi_connection.execute("PRAGMA foreign_keys=OFF")
         (foreign_keys,) = dbapi_connection.execute("PRAGMA foreign_keys").fetchone()
         if foreign_keys != 0:
@@ -286,7 +231,6 @@ def run_migrations_online() -> None:
         database_url(), poolclass=pool.NullPool, connect_args={"cached_statements": 0}
     )
     try:
-        refuse_creating_a_tracked_file(engine)
         # Ahead of SQLAlchemy's own first-connect handling, which rolls the connection back:
         # placed after it, the check would see the connection that rollback left, not the one
         # connect made.

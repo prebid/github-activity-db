@@ -9,7 +9,13 @@ listed in the [data dictionary](data-dictionary.md), which also says what consum
 | File | Use |
 |------|-----|
 | `github_activity.local.db` | The default `DATABASE_URL` (`sqlite+aiosqlite:///./github_activity.local.db`); git-ignored |
-| `github_activity.db` | Tracked in git and frozen at its pre-Step-3 content until Step 6c (D26): `scripts/check_frozen_db.py` pins its SHA-256 as a pre-commit hook, and `alembic/env.py` refuses to migrate it. It holds the first schema (revision `b3c4d5e6f7g8`), which the current code does not read |
+| `state-<UTC time>.db.gz` and `dashboard-v2.db.gz` on release `db` | What the scheduled sync publishes (redesign plan D41); see [development.md](development.md) |
+
+No database file is in git: `.gitignore` ignores every `*.db`. `github_activity.db`, which the
+repository tracked until 2026-12-01, was the database of 2026-10-15 at the first schema (revision
+`b3c4d5e6f7g8`), which the current code does not read. It left git with its guards (redesign plan
+D46) and stays in git history: `git show c1f474b:github_activity.db > first-schema.db` writes a
+copy. The name has no special meaning to the code any more.
 
 Build or upgrade a database with:
 
@@ -30,12 +36,12 @@ database per session, built by `alembic upgrade head` (`tests/conftest.py`).
 | `foreign_keys` | `ON` | SQLite disables it per connection by default; declared `ON DELETE` actions only hold with it on |
 | `busy_timeout` | `30000` ms | Wait for a lock before raising "database is locked". Python's `sqlite3` default is 5000 ms; in rollback-journal mode a reader's lock blocks a writer's commit, and the longer wait lets the sync outlast a concurrent read |
 
-The tracked database stays in SQLite's default rollback-journal mode (D20). The listener does
-not set the journal mode: that statement needs a lock, so every connection would fail while
-another process has a WAL database open. `scripts/check_db_journal.py` checks the tracked file's
-header as a pre-commit hook and in the test suite. In WAL mode committed transactions can sit in
-a git-ignored `*-wal` file until a checkpoint, so a commit, checkout, or stash could separate the
-database from its WAL. Step 6 of the redesign plan moves the database out of git.
+Databases stay in SQLite's default rollback-journal mode (D20). The listener does not set the
+journal mode: that statement needs a lock, so every connection would fail while another process
+has a WAL database open. A file the migrations build is in rollback-journal mode, and
+`scripts/scheduled_sync.py snapshot` refuses a snapshot whose header is not. In WAL mode
+committed transactions can sit in a `*-wal` file until a checkpoint, so a copy of the database
+file alone can miss them. Step 6 of the redesign plan reconsiders WAL.
 
 Timestamps use `UtcDateTime` (`db/types.py`): it rejects a naive datetime, stores an aware one
 converted to UTC, and returns aware UTC values. Defaults are `utc_now()`, never SQL's
@@ -73,12 +79,7 @@ converted to UTC, and returns aware UTC values. Defaults are `utc_now()`, never 
   disconnect. The upgrade then fails, even when a revision catches the refusal and goes on, and
   nothing is committed. An interrupt, a `SystemExit`, or that error ends the upgrade as itself.
 - Refused: offline `--sql` mode, databases other than SQLite, SQLite URI filenames
-  (`?uri=true`), a caller-supplied connection or `sqlalchemy.url`, and the tracked
-  `github_activity.db`. The connect listener asks SQLite which file it opened, so the tracked
-  file is refused through any path, symlink, or hard link, and so is any file named
-  `github_activity.db`, such as another checkout's copy; a missing path of that name, or a
-  missing file the driver's path resolves to under that name, is refused before SQLite would
-  create it.
+  (`?uri=true`), and a caller-supplied connection or `sqlalchemy.url`.
 - `downgrade()` raises: migrations are never downgraded, and a database the code cannot upgrade
   is rebuilt (redesign plan 5.4). The scheduled sync never rebuilds: it upgrades the newest
   published state snapshot (redesign plan D41), so every migration after `2d2ba76b177c` must upgrade a file that holds

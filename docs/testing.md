@@ -91,7 +91,7 @@ tests/
 │   ├── test_schema.py       # Head against the models and the frozen view SQL; CHECKs
 │   ├── test_views.py        # The consumer views on seeded data
 │   ├── test_types.py        # UtcDateTime
-│   ├── test_application_engine.py, test_tracked_database.py
+│   ├── test_application_engine.py
 ├── source/                  # GitHub source layer (redesign plan Step 2)
 │   ├── recordings.py        # Unit format, shared by the recorder and the replay
 │   ├── replay.py            # httpx transport answering from units, with fault injection
@@ -115,7 +115,7 @@ tests/
 ├── schema_versions.json     # schema version -> consumer (table or view, column) pairs, view digests
 ├── test_cli_app.py, test_cli_github.py, test_cli_sync.py, test_cli_verify.py   # The CLI, in process and installed
 ├── test_data_dictionary.py  # The dictionary and the schema-version lock
-└── test_*.py                # Settings, logging, scripts, import boundaries, build inputs
+└── test_*.py                # Settings, logging, scripts, import boundaries, build inputs, .gitignore
 ```
 
 ---

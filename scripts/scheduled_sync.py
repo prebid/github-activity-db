@@ -87,7 +87,7 @@ TIME = "%Y-%m-%dT%H:%M:%SZ"
 TOLERANCE = timedelta(minutes=30)
 MAX_INTERVAL_HOURS = 168
 SQLITE_MAGIC = b"SQLite format 3\x00"
-# Header bytes 18-19: 1 and 1 for a rollback journal, 2 and 2 for WAL (as check_db_journal.py).
+# Header bytes 18-19: 1 and 1 for a rollback journal, 2 and 2 for WAL.
 ROLLBACK_JOURNAL = b"\x01\x01"
 # The row counts the snapshot compares with its source, one query per table.
 COUNTS = {
